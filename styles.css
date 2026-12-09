@@ -88,7 +88,15 @@ html, body {
 }
 .icon-btn:hover { background: var(--bg-hover); }
 
-/* Gender Segmented Control */
+/* Topbar Switches (Language + Gender) */
+.topbar-switches {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.lang-switch,
 .gender-switch {
   display: flex;
   background: #0a0f1d;
@@ -96,6 +104,15 @@ html, body {
   border-radius: 9px;
   padding: 3px;
   gap: 3px;
+}
+
+.lang-switch .seg-btn {
+  padding: 5px 8px;
+  min-width: 30px;
+}
+.lang-switch .seg-btn.active {
+  background: #0f766e;
+  color: #fff;
 }
 
 .seg-btn {
@@ -279,6 +296,7 @@ html, body {
 .badge-muscle { background: rgba(239,68,68,0.2); color: #fca5a5; }
 .badge-bone { background: rgba(234,179,8,0.2); color: #fde047; }
 .badge-meridian { background: rgba(52,211,153,0.2); color: #6ee7b7; }
+.badge-ligament { background: rgba(56,189,248,0.22); color: #7dd3fc; }
 
 /* Panel Tabs */
 .panel-tabs {
@@ -437,6 +455,9 @@ html, body {
   width: 7px;
   height: 7px;
   border-radius: 50%;
+}
+.organ-legend b {
+  font-weight: 500;
 }
 
 .tung-banner {
@@ -1139,6 +1160,7 @@ html, body {
 .tag-muscle { background: rgba(239,68,68,0.2); color: #fca5a5; }
 .tag-bone { background: rgba(234,179,8,0.2); color: #fde047; }
 .tag-pink { background: rgba(244,114,182,0.2); color: #f9a8d4; }
+.tag-ligament { background: rgba(56,189,248,0.22); color: #7dd3fc; }
 .tag-warn { background: rgba(248,113,113,0.2); color: #fca5a5; }
 
 .insp-title {
@@ -1324,11 +1346,13 @@ html, body {
   .brand-text .subtitle { display: none; }
   .perf-badge { display: none; }
 
-  .gender-switch {
+  .topbar-switches {
     flex-shrink: 0;
     margin-left: auto;
+    gap: 5px;
   }
-  .seg-btn { padding: 4px 8px; font-size: 12px; }
+  .lang-switch .seg-btn { padding: 4px 6px; font-size: 11px; min-width: 24px; }
+  .seg-btn { padding: 4px 7px; font-size: 12px; }
 
   .cam-presets {
     width: 100%;

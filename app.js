@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { GLTFLoader } from './vendor/GLTFLoader.js';
 import { mergeGeometries } from './vendor/BufferGeometryUtils.js';
+import { tr, applyStaticI18n, TUNG_CHIPS_EN } from './i18n.js?v=9';
 
 // ============================================================================
 // 1. Unified Anatomical Female Warp (shared identically between JS & GLSL)
@@ -144,22 +145,79 @@ function stripSide(name) {
   return name.replace(/\.(l|r)$/i, '');
 }
 
+function t(key, vars = null) {
+  return tr(state.lang, key, vars);
+}
+
+function isEn() {
+  return state.lang === 'en';
+}
+
 function getSideLabel(name) {
-  if (name.endsWith('.l')) return '左側';
-  if (name.endsWith('.r')) return '右側';
-  return '正中';
+  if (name.endsWith('.l')) return t('side_L');
+  if (name.endsWith('.r')) return t('side_R');
+  return t('side_mid');
 }
 
 function getSideCodeLabel(side) {
-  if (side === 'L') return '左側';
-  if (side === 'R') return '右側';
-  return '正中線';
+  if (side === 'L') return t('side_L');
+  if (side === 'R') return t('side_R');
+  return t('side_M');
+}
+
+function getDepthLabel(depth) {
+  return t(`depth_${depth ?? 0}`);
+}
+
+function partPrimaryName(part) {
+  return isEn() ? part.base : part.zh;
+}
+
+function partSecondaryName(part) {
+  return isEn() ? part.zh : part.base;
+}
+
+function meridianLabel(code) {
+  const m = twDict?.meridians?.[code];
+  if (!m) return code;
+  return isEn() ? (m.en || m.zh) : m.zh;
+}
+
+function meridianShortLabel(code) {
+  const m = twDict?.meridians?.[code];
+  if (!m) return code;
+  return isEn() ? (m.short_en || m.short) : m.short;
+}
+
+function meridianClockLabel(code) {
+  const m = twDict?.meridians?.[code];
+  if (!m) return '';
+  return isEn() ? (m.clock_en || m.clock || '') : (m.clock || '');
+}
+
+function pointDisplayName(code, fallbackZh = '') {
+  const p = twDict?.points?.[code];
+  if (!p) return fallbackZh || code;
+  return isEn() ? (p.pinyin || code) : (p.zh || fallbackZh || code);
+}
+
+function tungDisplayName(tp) {
+  return isEn() ? (tp.pinyin || tp.zh) : tp.zh;
+}
+
+function tungZoneLabel(tp) {
+  return isEn() ? (tp.zone_en || tp.zone_zh) : tp.zone_zh;
+}
+
+function tungGroupLabel(tp) {
+  return isEn() ? (tp.group_en || tp.group) : tp.group;
 }
 
 // ============================================================================
 // 2. Application State
 // ============================================================================
 const state = {
+  lang: (typeof localStorage !== 'undefined' && localStorage.getItem('acu361_lang') === 'en') ? 'en' : 'zh',
   gender: 'male',
   femaleT: 0,
   femaleTarget: 0,
@@ -167,6 +225,9 @@ const state = {
   skinOpacity: 0.32,
   muscleDepth: { 1: true, 2: true, 3: true, fascia: false },
   showOrganExtra: false,
+  showLigamentCapsule: false,
+  onlyNeuroBeginner: false,
+  layerStatus: {}, // key -> { keyName, count, ready }
   hiddenParts: new Set(), // "layerKey:partId"
   showPoints: true,
   showMeridians: true,
@@ -179,7 +240,7 @@ const state = {
   showLabels: true,
   visibleMeridians: new Set(),
   activeRulers: new Set(),
-  selected: null, // { type: 'point'|'muscle'|'bone', ... }
+  selected: null, // { type: 'point'|'tung'|'muscle'|'bone'|'organ'|'ligament', ... }
   hovered: null,
   isolated: null, // { layerKey, partId }
   isDragging: false,
@@ -190,8 +251,11 @@ const state = {
 const MUSCLE_CORE_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3'];
 const MUSCLE_ALL_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia'];
 const ORGAN_KEYS = ['organ_core', 'organ_extra'];
-const PICKABLE_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia', 'bone', 'organ_core', 'organ_extra'];
-const DEPTH_LABELS = { 1: '第1層・表淺', 2: '第2層・中層', 3: '第3層・深層', 0: '筋膜／滑囊' };
+const LIGAMENT_KEYS = ['ligament_core', 'ligament_capsule'];
+const PICKABLE_KEYS = [
+  'muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia',
+  'bone', 'organ_core', 'organ_extra', 'ligament_core', 'ligament_capsule',
+];
 
 // Loaded Data
 let twDict = null;
@@ -199,6 +263,7 @@ let proxData = null;
 let neuroData = null;
 let tungData = null;
 let organData = null;
+let ligamentData = null;
 let tungById = new Map();
 let allPoints = [];
 let pointById = new Map();
@@ -594,7 +659,7 @@ async function loadSkinLayer() {
 }
 
 async function loadMuscleLayer() {
-  setStatus('muscle', '載入中…');
+  setLayerStatus('muscle', 'status_loading', null, false);
   const gltf = await loader.loadAsync('./data/body/muscle.glb');
   gltf.scene.updateMatrixWorld(true);
 
@@ -677,7 +742,7 @@ async function loadMuscleLayer() {
   }
 
   syncMuscleVisibility();
-  setStatus('muscle', `已載入 (${totalCore}肌)`, true);
+  setLayerStatus('muscle', 'status_loaded_muscle', totalCore, true);
   updatePerfBadge();
   requestRender();
 }
@@ -702,16 +767,16 @@ function syncMuscleVisibility() {
   // Update quick preset highlight & bottom peel pill label
   const d1 = state.muscleDepth[1], d2 = state.muscleDepth[2], d3 = state.muscleDepth[3];
   document.querySelectorAll('.depth-btn').forEach((b) => b.classList.remove('active'));
-  let pillLabel = '🔪 肌肉剝層：自訂';
+  let pillLabel = t('btn_peel_custom');
   if (d1 && d2 && d3) {
     document.querySelector('[data-depth-preset="all"]')?.classList.add('active');
-    pillLabel = '🔪 肌肉剝層：3 層全開';
+    pillLabel = t('btn_peel_all');
   } else if (!d1 && d2 && d3) {
     document.querySelector('[data-depth-preset="peel1"]')?.classList.add('active');
-    pillLabel = '🔪 已剝表淺層（露中＋深層）';
+    pillLabel = t('btn_peel_1');
   } else if (!d1 && !d2 && d3) {
     document.querySelector('[data-depth-preset="deep"]')?.classList.add('active');
-    pillLabel = '🔪 只看第 3 層深層肌';
+    pillLabel = t('btn_peel_deep');
   }
   const pill = document.getElementById('btn-peel-cycle');
   if (pill) pill.textContent = pillLabel;
@@ -742,7 +807,7 @@ function applyMuscleDepthPreset(preset) {
 }
 
 async function loadBoneLayer() {
-  setStatus('bone', '載入中…');
+  setLayerStatus('bone', 'status_loading', null, false);
   const gltf = await loader.loadAsync('./data/body/bone.glb');
   gltf.scene.updateMatrixWorld(true);
 
@@ -787,7 +852,7 @@ async function loadBoneLayer() {
     layerOffset: 2000,
   };
 
-  setStatus('bone', `已載入 (${parts.length}骨)`, true);
+  setLayerStatus('bone', 'status_loaded_bone', parts.length, true);
   updatePerfBadge();
   requestRender();
 }
@@ -811,7 +876,7 @@ async function loadOrganLayer() {
     syncOrganVisibility();
     return;
   }
-  setStatus('organ', '載入中…');
+  setLayerStatus('organ', 'status_loading', null, false);
   const gltf = await loader.loadAsync('./data/body/organ.glb');
   gltf.scene.updateMatrixWorld(true);
 
@@ -887,17 +952,112 @@ async function loadOrganLayer() {
   }
 
   syncOrganVisibility();
-  setStatus('organ', `已載入 (${coreParts.length}臟器)`, true);
+  setLayerStatus('organ', 'status_loaded_organ', coreParts.length, true);
+}
+
+function syncLigamentVisibility() {
+  const masterOn = document.getElementById('chk-ligament').checked;
+  if (layers.ligament_core) layers.ligament_core.mesh.visible = masterOn;
+  if (layers.ligament_capsule) layers.ligament_capsule.mesh.visible = masterOn && state.showLigamentCapsule;
+  updatePerfBadge();
+  requestRender();
+}
+
+async function loadLigamentLayer() {
+  if (layers.ligament_core) {
+    syncLigamentVisibility();
+    return;
+  }
+  setLayerStatus('ligament', 'status_loading', null, false);
+  const gltf = await loader.loadAsync('./data/body/ligament.glb');
+  gltf.scene.updateMatrixWorld(true);
+
+  const coreGeos = [], coreParts = [], coreMap = new Map();
+  const capGeos = [], capParts = [], capMap = new Map();
+
+  gltf.scene.traverse((c) => {
+    if (!c.isMesh) return;
+    const name = c.userData?.name || c.parent?.userData?.name || c.name || 'Ligament';
+    const base = stripSide(name);
+    const meta = ligamentData?.structures?.[base] || { zh: base, cat: 'ligament', capsule: false };
+    const catInfo = ligamentData?.categories?.[meta.cat] || { rgb: [0.85, 0.78, 0.58] };
+    const h = hashString(base);
+    let baseRgb = catInfo.rgb;
+    if (base.startsWith('Nucleus pulposus')) {
+      baseRgb = [0.42, 0.86, 0.76];
+    }
+    const shade = 0.90 + h * 0.20;
+    const rgb = [
+      Math.min(1, baseRgb[0] * shade),
+      Math.min(1, baseRgb[1] * shade),
+      Math.min(1, baseRgb[2] * shade),
+    ];
+
+    if (meta.capsule) {
+      const id = capParts.length;
+      capGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+      capParts.push({ id, name, base, zh: meta.zh, cat: meta.cat, isCapsule: true });
+      capMap.set(name, id);
+    } else {
+      const id = coreParts.length;
+      coreGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+      coreParts.push({ id, name, base, zh: meta.zh, cat: meta.cat, isCapsule: false });
+      coreMap.set(name, id);
+    }
+  });
+
+  if (coreGeos.length) {
+    const mergedCore = mergeGeometries(coreGeos, false);
+    coreGeos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({
+      key: 'ligament-core',
+      roughness: 0.44,
+      metalness: 0.04,
+    });
+    const mesh = new THREE.Mesh(mergedCore, mat);
+    scene.add(mesh);
+    const pickMat = createPickingMaterial(3100.0, uniforms.uIsolateId, uniforms.uHiddenTex);
+    const pickMesh = new THREE.Mesh(mergedCore, pickMat);
+    pickingScene.add(pickMesh);
+    layers.ligament_core = {
+      mesh, pickMesh, uniforms, hiddenMask,
+      parts: coreParts, nameToId: coreMap, layerOffset: 3100,
+    };
+  }
+
+  if (capGeos.length) {
+    const mergedCap = mergeGeometries(capGeos, false);
+    capGeos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({
+      key: 'ligament-capsule',
+      roughness: 0.56,
+      transparent: true,
+      opacity: 0.46,
+    });
+    const mesh = new THREE.Mesh(mergedCap, mat);
+    scene.add(mesh);
+    const pickMat = createPickingMaterial(3600.0, uniforms.uIsolateId, uniforms.uHiddenTex);
+    const pickMesh = new THREE.Mesh(mergedCap, pickMat);
+    pickingScene.add(pickMesh);
+    layers.ligament_capsule = {
+      mesh, pickMesh, uniforms, hiddenMask,
+      parts: capParts, nameToId: capMap, layerOffset: 3600,
+    };
+  }
+
+  syncLigamentVisibility();
+  setLayerStatus('ligament', 'status_loaded_ligament', coreParts.length + capParts.length, true);
 }
 
 async function loadOptionalLayer(layerKey) {
   if (layerKey === 'organ') return loadOrganLayer();
+  if (layerKey === 'ligament') return loadLigamentLayer();
   if (layers[layerKey]) {
     layers[layerKey].mesh.visible = true;
     requestRender();
     return;
   }
-  setStatus(layerKey, '載入中…');
+  setLayerStatus(layerKey, 'status_loading', null, false);
   const gltf = await loader.loadAsync(`./data/body/${layerKey}.glb`);
   gltf.scene.updateMatrixWorld(true);
 
@@ -923,22 +1083,29 @@ async function loadOptionalLayer(layerKey) {
   geos.forEach((g) => g.dispose());
   const { mat, uniforms } = createBatchedMaterial({
     key: layerKey,
-    roughness: layerKey === 'organ' ? 0.42 : 0.55,
+    roughness: 0.55,
   });
   const mesh = new THREE.Mesh(merged, mat);
   mesh.visible = document.getElementById(`chk-${layerKey}`).checked;
   scene.add(mesh);
   layers[layerKey] = { mesh, uniforms, parts: [] };
-  setStatus(layerKey, '已載入', true);
+  setLayerStatus(layerKey, 'status_loaded', null, true);
   updatePerfBadge();
   requestRender();
 }
 
-function setStatus(key, text, ready = false) {
+function setLayerStatus(key, msgKey, count = null, ready = false) {
+  state.layerStatus[key] = { msgKey, count, ready };
   const el = document.getElementById(`status-${key}`);
   if (!el) return;
-  el.textContent = text;
+  el.textContent = count !== null ? t(msgKey, { n: count }) : t(msgKey);
   el.classList.toggle('ready', ready);
+}
+
+function refreshAllLayerStatuses() {
+  for (const [key, info] of Object.entries(state.layerStatus)) {
+    setLayerStatus(key, info.msgKey, info.count, info.ready);
+  }
 }
 
 // ============================================================================
@@ -1258,7 +1425,7 @@ function setTungMode(enabled) {
   document.getElementById('chk-tung-mode').checked = enabled;
   const pill = document.getElementById('btn-tung-toggle');
   if (pill) {
-    pill.textContent = enabled ? '☯ 董氏奇穴：開' : '☯ 董氏奇穴：關';
+    pill.textContent = enabled ? t('btn_tung_on') : t('btn_tung_off');
     pill.classList.toggle('pill-tung-on', enabled);
   }
   tungGroup.visible = enabled;
@@ -1340,25 +1507,30 @@ function selectTungPoint(tp, fly = true) {
 
 function renderTungInspector(tp) {
   const boneBase = tp.nearest_bone ? stripSide(tp.nearest_bone) : '';
-  const boneZh = boneBase ? (twDict.bones[boneBase] || boneBase) : '無資料';
+  const boneZh = boneBase ? (twDict.bones[boneBase] || boneBase) : t('no_data');
+  const bonePrimary = isEn() ? (boneBase || t('no_data')) : boneZh;
+  const boneSub = isEn() ? (boneZh !== boneBase ? boneZh : '') : boneBase;
   const boneSide = tp.nearest_bone ? getSideLabel(tp.nearest_bone) : '';
   const siblings = (tungData?.points || []).filter(
     (x) => x.group === tp.group && x.side === tp.side && x.id !== tp.id
   );
+  const locText = isEn() ? (tp.loc_en || tp.loc) : tp.loc;
+  const useText = isEn() ? (tp.use_en || tp.use) : tp.use;
+  const cautionText = isEn() ? (tp.caution_en || tp.caution) : tp.caution;
 
   let html = `
     <div class="insp-header">
       <div class="insp-badges">
-        <span class="tag" style="background:rgba(16,185,129,0.22);color:#6ee7b7">☯ 董氏奇穴</span>
-        <span class="tag">${tp.zone_zh}</span>
+        <span class="tag" style="background:rgba(16,185,129,0.22);color:#6ee7b7">${t('insp_tung_badge')}</span>
+        <span class="tag">${tungZoneLabel(tp)}</span>
         <span class="tag">${tp.code}</span>
         <span class="tag">${getSideCodeLabel(tp.side)}</span>
       </div>
-      <div class="insp-title">${tp.zh}</div>
-      <div class="insp-sub">${tp.pinyin} ・ ${tp.group}</div>
+      <div class="insp-title">${tungDisplayName(tp)}</div>
+      <div class="insp-sub">${isEn() ? tp.zh : tp.pinyin} ・ ${tungGroupLabel(tp)}</div>
       ${siblings.length > 0 ? `
         <div class="insp-actions">
-          ${siblings.map((s) => `<button class="act-btn" data-jump-tung="${s.id}">倒馬配穴：${s.zh} (${s.code})</button>`).join('')}
+          ${siblings.map((s) => `<button class="act-btn" data-jump-tung="${s.id}">${t('insp_tung_sibling', { name: tungDisplayName(s), code: s.code })}</button>`).join('')}
         </div>
       ` : ''}
     </div>
@@ -1366,38 +1538,40 @@ function renderTungInspector(tp) {
 
   html += `
     <div class="insp-box tung-box">
-      <h4>✋ 董氏取穴定位與主治</h4>
-      <p><b>位置：</b>${tp.loc}</p>
-      <p style="margin-top:6px"><b>臨床主治：</b>${tp.use}</p>
-      <p class="neuro-caveat">註：3D 座標係依董氏解剖骨標與 Z-Anatomy 體表投影建置，供學習辨識方位參考。</p>
+      <h4>${t('insp_tung_box_title')}</h4>
+      <p><b>${t('insp_tung_loc')}</b>${locText}</p>
+      <p style="margin-top:6px"><b>${t('insp_tung_use')}</b>${useText}</p>
+      <p class="neuro-caveat">${t('insp_tung_caveat')}</p>
     </div>
   `;
 
-  if (tp.caution) {
+  if (cautionText) {
     html += `
       <div class="insp-box warn-box">
-        <h4>⚠️ 安全提醒</h4>
-        <p>${tp.caution}</p>
+        <h4>${t('insp_caution_title')}</h4>
+        <p>${cautionText}</p>
       </div>
     `;
   }
 
   const nearbyMuscles = tp.nearby_muscles || [];
-  html += `<div class="insp-box"><h4>💪 正下方／鄰近肌肉（滑過即亮、點擊可單獨標註）</h4><div class="struct-list">`;
+  html += `<div class="insp-box"><h4>${t('insp_muscles_title')}</h4><div class="struct-list">`;
   if (nearbyMuscles.length === 0) {
-    html += `<p style="color:var(--text-sub)">此處緊貼骨面或肌腱。</p>`;
+    html += `<p style="color:var(--text-sub)">${t('insp_muscles_none')}</p>`;
   } else {
     nearbyMuscles.forEach((m, idx) => {
       const mBase = stripSide(m.name);
       const mMeta = twDict.muscles[mBase];
       const mZh = mMeta?.zh || mBase;
+      const mPrimary = isEn() ? mBase : mZh;
+      const mSub = isEn() ? mZh : mBase;
       const mSide = getSideLabel(m.name);
-      const depthTxt = mMeta?.depth ? `・${DEPTH_LABELS[mMeta.depth]}` : '';
+      const depthTxt = mMeta?.depth ? `・${getDepthLabel(mMeta.depth)}` : '';
       html += `
         <button class="struct-btn" data-jump-muscle="${encodeURIComponent(m.name)}">
           <div>
-            <span class="s-name">${mZh}（${mSide}） ${idx === 0 ? '★ 最近' : ''}</span>
-            <span class="s-en">${mBase}${depthTxt}</span>
+            <span class="s-name">${mPrimary} (${mSide}) ${idx === 0 ? t('insp_nearest') : ''}</span>
+            <span class="s-en">${mSub}${depthTxt}</span>
           </div>
           <span class="s-dist">${m.dist_mm} mm</span>
         </button>
@@ -1408,12 +1582,12 @@ function renderTungInspector(tp) {
 
   html += `
     <div class="insp-box">
-      <h4>🦴 最近骨性標誌（摸骨對照）</h4>
+      <h4>${t('insp_bone_title')}</h4>
       <div class="struct-list">
         <button class="struct-btn" data-jump-bone="${encodeURIComponent(tp.nearest_bone || '')}">
           <div>
-            <span class="s-name">${boneZh}（${boneSide}）</span>
-            <span class="s-en">${boneBase}</span>
+            <span class="s-name">${bonePrimary}${boneSide ? ` (${boneSide})` : ''}</span>
+            <span class="s-en">${boneSub}</span>
           </div>
           <span class="s-dist">${tp.bone_distance_mm ?? '-'} mm</span>
         </button>
@@ -1600,6 +1774,14 @@ function pickAnatomyGPU(mx, my, w, h) {
 
   const id = pickPixel[0] + (pickPixel[1] << 8) + (pickPixel[2] << 16);
   if (id === 0) return null;
+  if (id >= 3600 && layers.ligament_capsule) {
+    const part = layers.ligament_capsule.parts[id - 3600];
+    return part ? { type: 'ligament', layerKey: 'ligament_capsule', part } : null;
+  }
+  if (id >= 3100 && layers.ligament_core) {
+    const part = layers.ligament_core.parts[id - 3100];
+    return part ? { type: 'ligament', layerKey: 'ligament_core', part } : null;
+  }
   if (id >= 2800 && layers.organ_extra) {
     const part = layers.organ_extra.parts[id - 2800];
     return part ? { type: 'organ', layerKey: 'organ_extra', part } : null;
@@ -1695,6 +1877,7 @@ function clearIsolation() {
   }
   syncMuscleVisibility();
   syncOrganVisibility();
+  syncLigamentVisibility();
   if (layers.bone) layers.bone.mesh.visible = document.getElementById('chk-bone').checked;
 }
 
@@ -1704,7 +1887,7 @@ function setHoverHighlight(hit) {
     const lyr = layers[key];
     if (!lyr) continue;
     lyr.uniforms.uHoverId.value =
-      hit && (hit.type === 'muscle' || hit.type === 'bone' || hit.type === 'organ') && hit.layerKey === key
+      hit && (hit.type === 'muscle' || hit.type === 'bone' || hit.type === 'organ' || hit.type === 'ligament') && hit.layerKey === key
         ? hit.part.id
         : -1;
   }
@@ -1877,7 +2060,7 @@ function buildNeuroOverlayForPoint(pt) {
     neuroGroup.add(spineOrb, spineHalo);
     activeNeuroPinData.push({
       pos3: [spineVec.x, spineVec.y, spineVec.z],
-      label: `⚡ 脊髓節段 ${ev.segment}`,
+      label: `${t('spine_pin_prefix')}${ev.segment}`,
       color: '#38bdf8',
       isSpine: true,
       offsetY: 0,
@@ -1955,7 +2138,7 @@ function buildNeuroOverlayForPoint(pt) {
       const offsetY = (idx - (hubs.length - 1) / 2) * 24;
       activeNeuroPinData.push({
         pos3: hub.pos,
-        label: `🧠 ${hub.zh}`,
+        label: `🧠 ${isEn() ? (hub.en || hub.zh) : hub.zh}`,
         color: hub.color || '#c084fc',
         isSpine: false,
         offsetY,
@@ -1971,7 +2154,7 @@ function setNeuroMode(enabled) {
   document.getElementById('chk-neuro-mode').checked = enabled;
   const pill = document.getElementById('btn-neuro-toggle');
   if (pill) {
-    pill.textContent = enabled ? '🧠 神經實證：開' : '🧠 神經實證：關';
+    pill.textContent = enabled ? t('btn_neuro_on') : t('btn_neuro_off');
     pill.classList.toggle('pill-neuro-on', enabled);
   }
   document.getElementById('neuro-banner')?.classList.toggle('hidden', !enabled);
@@ -2089,7 +2272,13 @@ function selectPoint(pt, fly = true) {
 function selectAnatomy(layerKey, part, fly = false) {
   clearIsolation();
   clearHighlights();
-  const type = layerKey === 'bone' ? 'bone' : layerKey.startsWith('organ') ? 'organ' : 'muscle';
+  const type = layerKey === 'bone'
+    ? 'bone'
+    : layerKey.startsWith('organ')
+      ? 'organ'
+      : layerKey.startsWith('ligament')
+        ? 'ligament'
+        : 'muscle';
   state.selected = { type, layerKey, part };
 
   // Ensure the clicked/searched layer & part are visible
@@ -2112,6 +2301,14 @@ function selectAnatomy(layerKey, part, fly = false) {
     state.showOrganExtra = true;
     document.getElementById('chk-show-organ-extra').checked = true;
     syncOrganVisibility();
+  } else if (layerKey === 'ligament_core') {
+    document.getElementById('chk-ligament').checked = true;
+    syncLigamentVisibility();
+  } else if (layerKey === 'ligament_capsule') {
+    document.getElementById('chk-ligament').checked = true;
+    state.showLigamentCapsule = true;
+    document.getElementById('chk-show-ligament-capsule').checked = true;
+    syncLigamentVisibility();
   } else if (layerKey === 'bone' && !layers.bone.mesh.visible) {
     document.getElementById('chk-bone').checked = true;
     layers.bone.mesh.visible = true;
@@ -2136,7 +2333,9 @@ function selectAnatomy(layerKey, part, fly = false) {
       ? proxData.bone_centers
       : type === 'organ'
         ? (organData?.centers || {})
-        : proxData.muscle_centers;
+        : type === 'ligament'
+          ? (ligamentData?.centers || {})
+          : proxData.muscle_centers;
     const c = centers[part.name];
     if (c) {
       const [wx, wy, wz] = warpFemaleJS(c[0], c[1], c[2], state.femaleT, false);
@@ -2146,7 +2345,8 @@ function selectAnatomy(layerKey, part, fly = false) {
         : new THREE.Vector3(wx * 0.85, 0, wz);
       if (out.lengthSq() < 100) out.set(0, 0, 1);
       out.normalize();
-      const camPos = target.clone().add(out.multiplyScalar(type === 'organ' ? 520 : 560)).add(new THREE.Vector3(0, 50, 0));
+      const dist = type === 'ligament' ? 420 : type === 'organ' ? 520 : 560;
+      const camPos = target.clone().add(out.multiplyScalar(dist)).add(new THREE.Vector3(0, 45, 0));
       animateCamera(camPos, target);
     }
   }
@@ -2184,6 +2384,10 @@ function toggleIsolateSelected() {
       for (const k of ORGAN_KEYS) {
         if (layers[k]) layers[k].mesh.visible = k === layerKey;
       }
+    } else if (LIGAMENT_KEYS.includes(layerKey)) {
+      for (const k of LIGAMENT_KEYS) {
+        if (layers[k]) layers[k].mesh.visible = k === layerKey;
+      }
     }
     layers[layerKey].uniforms.uIsolateId.value = part.id;
   }
@@ -2196,7 +2400,9 @@ function renderPointInspector(pt) {
   const mInfo = twDict.meridians[pt.meridian] || { zh: pt.meridian, color: '#38bdf8' };
   const nearbyMuscles = proxData.point_muscles[pt.id] || [];
   const boneBase = pt.nearest_bone ? stripSide(pt.nearest_bone) : '';
-  const boneZh = boneBase ? (twDict.bones[boneBase] || boneBase) : '無資料';
+  const boneZh = boneBase ? (twDict.bones[boneBase] || boneBase) : t('no_data');
+  const bonePrimary = isEn() ? (boneBase || t('no_data')) : boneZh;
+  const boneSub = isEn() ? (boneZh !== boneBase ? boneZh : '') : boneBase;
   const boneSide = pt.nearest_bone ? getSideLabel(pt.nearest_bone) : '';
 
   // Find prev / next along same meridian & side
@@ -2206,40 +2412,43 @@ function renderPointInspector(pt) {
   const nextPt = curIdx >= 0 && curIdx < merPts.length - 1 ? merPts[curIdx + 1] : null;
 
   const isFemale = state.gender === 'female';
+  const ptTag = isEn() ? (pInfo.tag_en || pInfo.tag) : pInfo.tag;
+  const ptTip = isEn() ? (pInfo.tip_en || pInfo.tip) : pInfo.tip;
+  const ptFemaleNote = isEn() ? (pInfo.female_note_en || pInfo.female_note) : pInfo.female_note;
 
   let html = `
     <div class="insp-header">
       <div class="insp-badges">
-        <span class="tag" style="background:${mInfo.color}28;color:${mInfo.color}">${mInfo.zh}</span>
+        <span class="tag" style="background:${mInfo.color}28;color:${mInfo.color}">${meridianLabel(pt.meridian)}</span>
         <span class="tag">${pt.code}</span>
         <span class="tag">${getSideCodeLabel(pt.side)}</span>
-        ${pInfo.tag ? `<span class="tag" style="background:rgba(52,211,153,0.18);color:#6ee7b7">${pInfo.tag}</span>` : ''}
-        ${pInfo.extra ? `<span class="tag" style="background:rgba(52,211,153,0.2);color:#6ee7b7">經外奇穴 / 國標督脈</span>` : ''}
+        ${ptTag ? `<span class="tag" style="background:rgba(52,211,153,0.18);color:#6ee7b7">${ptTag}</span>` : ''}
+        ${pInfo.extra ? `<span class="tag" style="background:rgba(52,211,153,0.2);color:#6ee7b7">${t('insp_extra_tag')}</span>` : ''}
       </div>
-      <div class="insp-title">${pInfo.zh}</div>
-      <div class="insp-sub">${pInfo.pinyin} ・ ${mInfo.clock || ''}</div>
+      <div class="insp-title">${isEn() ? `${pInfo.pinyin || pt.code}` : pInfo.zh}</div>
+      <div class="insp-sub">${isEn() ? pInfo.zh : pInfo.pinyin} ・ ${meridianClockLabel(pt.meridian)}</div>
       <div class="insp-actions">
-        <button class="act-btn primary" id="btn-only-this-mer">只看${mInfo.short}</button>
-        ${prevPt ? `<button class="act-btn" id="btn-prev-pt">← ${twDict.points[prevPt.code]?.zh || prevPt.code}</button>` : ''}
-        ${nextPt ? `<button class="act-btn" id="btn-next-pt">${twDict.points[nextPt.code]?.zh || nextPt.code} →</button>` : ''}
+        <button class="act-btn primary" id="btn-only-this-mer">${t('insp_only_mer', { name: meridianShortLabel(pt.meridian) })}</button>
+        ${prevPt ? `<button class="act-btn" id="btn-prev-pt">← ${pointDisplayName(prevPt.code, prevPt.code)}</button>` : ''}
+        ${nextPt ? `<button class="act-btn" id="btn-next-pt">${pointDisplayName(nextPt.code, nextPt.code)} →</button>` : ''}
       </div>
     </div>
   `;
 
-  if (pInfo.tip) {
+  if (ptTip) {
     html += `
       <div class="insp-box">
-        <h4>✋ 新手白話取穴技巧</h4>
-        <p>${pInfo.tip}</p>
+        <h4>${t('insp_tip_title')}</h4>
+        <p>${ptTip}</p>
       </div>
     `;
   }
 
-  if (pInfo.female_note) {
+  if (ptFemaleNote) {
     html += `
       <div class="insp-box ${pInfo.pregnancy_caution ? 'warn-box' : 'female-box'}">
-        <h4>${isFemale ? '♀ 女性定位與安全重點（已啟用女性模式）' : '♀ 女性取穴差異備註'}</h4>
-        <p>${pInfo.female_note}</p>
+        <h4>${isFemale ? t('insp_female_title_on') : t('insp_female_title_off')}</h4>
+        <p>${ptFemaleNote}</p>
       </div>
     `;
   }
@@ -2248,65 +2457,74 @@ function renderPointInspector(pt) {
   if (state.neuroMode && neuroData) {
     const ev = neuroData.evidence[pt.code];
     const nearNerves = neuroData.point_nerves[pt.id] || [];
+    const fmtNerve = (n) => isEn() ? `${stripSide(n.name)} (${n.dist_mm}mm)` : `${n.zh} (${n.dist_mm}mm)`;
     if (ev) {
-      const lvlTxt = ev.level === 'strong' ? '頂級期刊／fMRI 整合實證' : '脊髓節段與臨床影像實證';
+      const lvlTxt = ev.level === 'strong' ? t('insp_neuro_strong') : t('insp_neuro_mod');
+      const pTitle = isEn() ? (ev.pathway_title_en || ev.pathway_title) : ev.pathway_title;
+      const mech = isEn() ? (ev.mechanism_en || ev.mechanism) : ev.mechanism;
+      const nerveTxt = isEn() ? (ev.nerve_en || ev.nerve_zh) : ev.nerve_zh;
+      const refsList = isEn() ? (ev.refs_en || ev.refs) : ev.refs;
       html += `
         <div class="insp-box neuro-box">
-          <h4><span>🧠 神經科學實證（刺激區域與通路）</span><span class="neuro-level-tag">${lvlTxt}</span></h4>
-          <div class="neuro-pathway-title">⚡ ${ev.pathway_title}</div>
-          <p>${ev.mechanism}</p>
+          <h4><span>${t('insp_neuro_title')}</span><span class="neuro-level-tag">${lvlTxt}</span></h4>
+          <div class="neuro-pathway-title">⚡ ${pTitle}</div>
+          <p>${mech}</p>
           <div class="neuro-meta-row">
-            <span class="neuro-seg-pill">脊髓節段：${ev.segment}</span>
-            <span class="neuro-seg-pill">周邊神經：${ev.nerve_zh}</span>
+            <span class="neuro-seg-pill">${t('insp_neuro_seg', { seg: ev.segment })}</span>
+            <span class="neuro-seg-pill">${t('insp_neuro_nerve', { nerve: nerveTxt })}</span>
           </div>
       `;
       if (ev.brain_hubs && ev.brain_hubs.length > 0) {
-        html += `<div style="font-size:11px;color:#d8b4fe;margin-top:6px;font-weight:700">🎯 研究顯示主要調節腦區（點擊看大腦位置）：</div><div class="brain-hub-list">`;
+        html += `<div style="font-size:11px;color:#d8b4fe;margin-top:6px;font-weight:700">${t('insp_neuro_hubs')}</div><div class="brain-hub-list">`;
         for (const hk of ev.brain_hubs) {
           const hb = neuroData.brain_hubs[hk];
           if (!hb) continue;
-          html += `<button class="brain-hub-btn" data-focus-brain="${hk}" title="${hb.role}"><span class="dot" style="background:${hb.color}"></span>${hb.zh}</button>`;
+          const hbName = isEn() ? (hb.en || hb.zh) : hb.zh;
+          const hbRole = isEn() ? (hb.role_en || hb.role) : hb.role;
+          html += `<button class="brain-hub-btn" data-focus-brain="${hk}" title="${hbRole}"><span class="dot" style="background:${hb.color}"></span>${hbName}</button>`;
         }
-        html += `<button class="brain-hub-btn" id="btn-view-full-pathway" style="border-color:#38bdf8;color:#7dd3fc">🔭 全身通路視角</button>`;
+        html += `<button class="brain-hub-btn" id="btn-view-full-pathway" style="border-color:#38bdf8;color:#7dd3fc">${t('insp_neuro_full_view')}</button>`;
         html += `</div>`;
       }
       if (nearNerves.length > 0) {
-        html += `<div style="font-size:11px;color:#94a3b8;margin-top:8px">🔍 3D 模型最近神經：${nearNerves.map((n) => `${n.zh} (${n.dist_mm}mm)`).join('、')}</div>`;
+        html += `<div style="font-size:11px;color:#94a3b8;margin-top:8px">${t('insp_neuro_3d_nerve')}${nearNerves.map(fmtNerve).join(isEn() ? ', ' : '、')}</div>`;
       }
-      if (ev.refs && ev.refs.length > 0) {
-        html += `<ul class="neuro-refs">${ev.refs.map((r) => `<li>${r}</li>`).join('')}</ul>`;
+      if (refsList && refsList.length > 0) {
+        html += `<ul class="neuro-refs">${refsList.map((r) => `<li>${r}</li>`).join('')}</ul>`;
       }
       html += `</div>`;
     } else {
       html += `
         <div class="insp-box neuro-box">
-          <h4><span>🧠 3D 解剖鄰近神經（神經實證模式）</span><span class="neuro-level-tag">解剖鄰近推論</span></h4>
+          <h4><span>${t('insp_neuro_prox_title')}</span><span class="neuro-level-tag">${t('insp_neuro_prox_tag')}</span></h4>
           <p>${nearNerves.length > 0
-            ? '3D 神經模型計算出此穴位最鄰近之周邊神經：<b>' + nearNerves.map((n) => `${n.zh}（${n.dist_mm} mm）`).join('、') + '</b>。'
-            : '此穴位位於表淺肌筋膜區。'}</p>
-          <p class="neuro-caveat">註：此穴位目前尚無大型 fMRI 腦區整合分析共識，現代研究認為主要透過局部筋膜機械轉導、腺苷局部止痛與同節段脊髓反射發揮作用。（經典實證大穴可至左側「常用 25 穴」或搜尋 ST36、ST25、LI4、PC6、LR3、GB34、背俞穴查看 3D 腦區與通路）</p>
+            ? t('insp_neuro_prox_lead') + '<b>' + nearNerves.map(fmtNerve).join(isEn() ? ', ' : '、') + '</b>.'
+            : t('insp_neuro_prox_none')}</p>
+          <p class="neuro-caveat">${t('insp_neuro_caveat')}</p>
         </div>
       `;
     }
   }
 
   // Underlying Muscles (hover to highlight, click to focus!)
-  html += `<div class="insp-box"><h4>💪 正下方／鄰近肌肉（滑過即亮、點擊可單獨標註）</h4><div class="struct-list">`;
+  html += `<div class="insp-box"><h4>${t('insp_muscles_title')}</h4><div class="struct-list">`;
   if (nearbyMuscles.length === 0) {
-    html += `<p style="color:var(--text-sub)">此處主要為骨面或表淺結締組織。</p>`;
+    html += `<p style="color:var(--text-sub)">${t('insp_muscles_none')}</p>`;
   } else {
     nearbyMuscles.forEach((m, idx) => {
       const mBase = stripSide(m.name);
       const mMeta = twDict.muscles[mBase];
       const mZh = mMeta?.zh || mBase;
+      const mPrimary = isEn() ? mBase : mZh;
+      const mSub = isEn() ? mZh : mBase;
       const mSide = getSideLabel(m.name);
-      const depthTxt = mMeta?.depth ? `・${DEPTH_LABELS[mMeta.depth]}` : '';
-      const badge = idx === 0 ? '★ 最近' : '';
+      const depthTxt = mMeta?.depth ? `・${getDepthLabel(mMeta.depth)}` : '';
+      const badge = idx === 0 ? t('insp_nearest') : '';
       html += `
         <button class="struct-btn" data-jump-muscle="${encodeURIComponent(m.name)}">
           <div>
-            <span class="s-name">${mZh}（${mSide}） ${badge}</span>
-            <span class="s-en">${mBase}${depthTxt}</span>
+            <span class="s-name">${mPrimary} (${mSide}) ${badge}</span>
+            <span class="s-en">${mSub}${depthTxt}</span>
           </div>
           <span class="s-dist">${m.dist_mm} mm</span>
         </button>
@@ -2318,12 +2536,12 @@ function renderPointInspector(pt) {
   // Nearest Bone (clickable!)
   html += `
     <div class="insp-box">
-      <h4>🦴 最近骨性標誌（摸骨對照）</h4>
+      <h4>${t('insp_bone_title')}</h4>
       <div class="struct-list">
         <button class="struct-btn" data-jump-bone="${encodeURIComponent(pt.nearest_bone || '')}">
           <div>
-            <span class="s-name">${boneZh}（${boneSide}）</span>
-            <span class="s-en">${boneBase}</span>
+            <span class="s-name">${bonePrimary}${boneSide ? ` (${boneSide})` : ''}</span>
+            <span class="s-en">${boneSub}</span>
           </div>
           <span class="s-dist">${pt.bone_distance_mm ?? '-'} mm</span>
         </button>
@@ -2333,11 +2551,11 @@ function renderPointInspector(pt) {
 
   html += `
     <div class="insp-box">
-      <h4>📐 3D 空間座標（Acu361 標準毫米系）</h4>
+      <h4>${t('insp_coords_title')}</h4>
       <div class="coord-grid">
-        <div class="coord-cell"><span>X（左正）</span><strong>${pt.pos[0]}</strong></div>
-        <div class="coord-cell"><span>Y（高度）</span><strong>${pt.pos[1]}</strong></div>
-        <div class="coord-cell"><span>Z（前正）</span><strong>${pt.pos[2]}</strong></div>
+        <div class="coord-cell"><span>${t('insp_coord_x')}</span><strong>${pt.pos[0]}</strong></div>
+        <div class="coord-cell"><span>${t('insp_coord_y')}</span><strong>${pt.pos[1]}</strong></div>
+        <div class="coord-cell"><span>${t('insp_coord_z')}</span><strong>${pt.pos[2]}</strong></div>
       </div>
     </div>
   `;
@@ -2399,18 +2617,30 @@ function renderPointInspector(pt) {
 function renderAnatomyInspector(layerKey, part) {
   const isBone = layerKey === 'bone';
   const isOrgan = layerKey.startsWith('organ');
-  const noun = isBone ? '骨骼' : isOrgan ? '臟器' : '肌肉';
-  const catLabelMap = {
-    muscle: '骨骼肌',
-    tendon: '肌腱／腱膜',
-    fascia: '筋膜',
-    bursa: '滑囊',
-    sheath: '腱鞘／支持帶',
-    bone: '骨骼',
-    organ: part.sysZh || '內臟',
-  };
-  const isIso = state.isolated && state.isolated.layerKey === layerKey && state.isolated.partId === part.id;
+  const isLigament = layerKey.startsWith('ligament');
   const sysInfo = isOrgan ? organData?.systems?.[part.sys] : null;
+  const ligCat = isLigament ? ligamentData?.categories?.[part.cat] : null;
+  const ligMeta = isLigament ? ligamentData?.structures?.[part.base] : null;
+  const sideText = getSideLabel(part.name);
+
+  let catBadge = t('cat_anatomy');
+  if (isOrgan) {
+    catBadge = isEn() ? (sysInfo?.en || part.sys) : (sysInfo?.zh || t('badge_organ'));
+  } else if (isLigament) {
+    catBadge = isEn() ? (ligCat?.en || t('badge_ligament')) : (ligCat?.zh || t('badge_ligament'));
+  } else {
+    const mapKey = {
+      muscle: 'cat_muscle',
+      tendon: 'cat_tendon',
+      fascia: 'cat_fascia',
+      bursa: 'cat_bursa',
+      sheath: 'cat_sheath',
+      bone: 'cat_bone',
+    }[part.cat];
+    catBadge = mapKey ? t(mapKey) : t('cat_anatomy');
+  }
+
+  const isIso = state.isolated && state.isolated.layerKey === layerKey && state.isolated.partId === part.id;
   const nearPts = isBone
     ? allPoints
         .filter((p) => p.nearest_bone === part.name)
@@ -2419,65 +2649,83 @@ function renderAnatomyInspector(layerKey, part) {
         .map((p) => ({ id: p.id, code: p.code, dist_mm: p.bone_distance_mm }))
     : isOrgan
       ? (sysInfo?.points || []).map((pid) => ({ id: pid, code: pid.split('_')[0], dist_mm: null }))
-      : (proxData.muscle_to_points[part.name] || []);
+      : isLigament
+        ? (ligamentData?.ligament_to_points?.[part.name] || [])
+        : (proxData.muscle_to_points[part.name] || []);
 
   // Opposite side quick switch
   let oppName = null;
   if (part.name.endsWith('.l')) oppName = part.name.slice(0, -2) + '.r';
   else if (part.name.endsWith('.r')) oppName = part.name.slice(0, -2) + '.l';
   const oppId = oppName ? layers[layerKey]?.nameToId.get(oppName) : undefined;
+  const oppLabel = part.name.endsWith('.l') ? t('insp_switch_R') : t('insp_switch_L');
+
+  const tagClass = isBone ? 'tag-bone' : isOrgan ? 'tag-pink' : isLigament ? 'tag-ligament' : 'tag-muscle';
 
   let html = `
     <div class="insp-header">
       <div class="insp-badges">
-        <span class="tag ${isBone ? 'tag-bone' : isOrgan ? 'tag-pink' : 'tag-muscle'}">${catLabelMap[part.cat] || '解剖結構'}</span>
-        ${!isBone && !isOrgan && part.depth ? `<span class="tag" style="background:rgba(245,158,11,0.18);color:#fde68a">${DEPTH_LABELS[part.depth]}</span>` : ''}
-        <span class="tag">${part.side}</span>
+        <span class="tag ${tagClass}">${catBadge}</span>
+        ${!isBone && !isOrgan && !isLigament && part.depth ? `<span class="tag" style="background:rgba(245,158,11,0.18);color:#fde68a">${getDepthLabel(part.depth)}</span>` : ''}
+        <span class="tag">${sideText}</span>
       </div>
-      <div class="insp-title">${part.zh}</div>
-      <div class="insp-sub">${part.base}</div>
+      <div class="insp-title">${partPrimaryName(part)}</div>
+      <div class="insp-sub">${partSecondaryName(part)}</div>
       <div class="insp-actions">
         <button class="act-btn ${isIso ? 'active' : 'primary'}" id="btn-isolate-part">
-          ${isIso ? '✓ 恢復顯示全部' : '🎯 單獨隔離這' + (isOrgan ? '個臟器' : '塊' + noun)}
+          ${isIso ? t('insp_iso_restore') : t('insp_iso_part')}
         </button>
-        <button class="act-btn" id="btn-hide-part" title="暫時隱藏以觀察後方深層構造">
-          🙈 隱藏這${isOrgan ? '個臟器（露出後方）' : '塊' + noun + '（露出下方）'}
+        <button class="act-btn" id="btn-hide-part" title="${t('insp_hide_title')}">
+          ${t('insp_hide_part')}
         </button>
-        ${oppId !== undefined ? `<button class="act-btn" id="btn-opp-part">切換至${part.side === '左側' ? '右側' : '左側'}</button>` : ''}
-        ${sysInfo?.meridian ? `<button class="act-btn" id="btn-organ-meridian">查看對應${twDict.meridians[sysInfo.meridian]?.short || ''}</button>` : ''}
+        ${oppId !== undefined ? `<button class="act-btn" id="btn-opp-part">${oppLabel}</button>` : ''}
+        ${sysInfo?.meridian ? `<button class="act-btn" id="btn-organ-meridian">${t('insp_view_meridian', { name: meridianShortLabel(sysInfo.meridian) })}</button>` : ''}
       </div>
     </div>
   `;
 
-  if (isOrgan && sysInfo?.tcm) {
+  if (isOrgan && (sysInfo?.tcm || sysInfo?.tcm_en)) {
     html += `
       <div class="insp-box">
-        <h4>🫀 解剖位置與中醫臟腑關聯</h4>
-        <p>${sysInfo.tcm}</p>
+        <h4>${t('insp_organ_tcm_title')}</h4>
+        <p>${isEn() ? (sysInfo.tcm_en || sysInfo.tcm) : sysInfo.tcm}</p>
       </div>
     `;
   }
 
+  if (isLigament) {
+    const noteText = isEn()
+      ? (ligMeta?.note_en || ligCat?.desc_en || '')
+      : (ligMeta?.note_zh || ligCat?.desc_zh || '');
+    if (noteText) {
+      html += `
+        <div class="insp-box">
+          <h4>${t('insp_lig_note_title')}</h4>
+          <p>${noteText}</p>
+        </div>
+      `;
+    }
+  }
+
   html += `
     <div class="insp-box">
-      <h4>📍 ${isOrgan ? '對應之背俞穴／募穴與常用要穴（點擊跳轉）' : '位於此' + noun + '上方／鄰近的穴道（點擊跳轉）'}</h4>
+      <h4>${isOrgan ? t('insp_organ_pts_title') : t('insp_near_pts_title')}</h4>
       <div class="struct-list">
   `;
   if (nearPts.length === 0) {
-    html += `<p style="color:var(--text-sub)">${isOrgan ? '此結構無直接單一對應經穴。' : '此深層結構表面 30 mm 內無直接對應體表經穴。'}</p>`;
+    html += `<p style="color:var(--text-sub)">${isOrgan ? t('insp_organ_pts_none') : t('insp_near_pts_none')}</p>`;
   } else {
     for (const item of nearPts) {
       const pObj = pointById.get(item.id);
       if (!pObj) continue;
-      const pTw = twDict.points[pObj.code];
       const mTw = twDict.meridians[pObj.meridian];
       html += `
         <button class="struct-btn" data-jump-point="${pObj.id}">
           <div>
-            <span class="s-name">${pTw?.zh || pObj.name_zh}（${pObj.code}）</span>
-            <span class="s-en" style="color:${mTw?.color || '#94a3b8'}">${mTw?.zh || pObj.meridian} ・ ${getSideCodeLabel(pObj.side)}</span>
+            <span class="s-name">${pointDisplayName(pObj.code, pObj.name_zh)} (${pObj.code})</span>
+            <span class="s-en" style="color:${mTw?.color || '#94a3b8'}">${meridianLabel(pObj.meridian)} ・ ${getSideCodeLabel(pObj.side)}</span>
           </div>
-          <span class="s-dist">${item.dist_mm !== null ? item.dist_mm + ' mm' : '對應要穴'}</span>
+          <span class="s-dist">${item.dist_mm !== null ? item.dist_mm + ' mm' : t('insp_key_point')}</span>
         </button>
       `;
     }
@@ -2548,25 +2796,27 @@ function buildLeftPanels() {
   const groups = ['手三陰', '手三陽', '足三陽', '足三陰', '任督二脈'];
   merList.innerHTML = '';
   for (const grp of groups) {
+    const firstInGrp = Object.values(twDict.meridians).find((m) => m.group === grp);
     const h = document.createElement('div');
     h.className = 'mer-group-title';
-    h.textContent = grp;
+    h.textContent = isEn() ? (firstInGrp?.group_en || grp) : grp;
     merList.appendChild(h);
 
     for (const [code, info] of Object.entries(twDict.meridians)) {
       if (info.group !== grp) continue;
+      const checked = state.visibleMeridians.has(code) ? 'checked' : '';
       const row = document.createElement('div');
       row.className = 'mer-item';
       row.innerHTML = `
         <label>
-          <input type="checkbox" data-mer="${code}" checked />
+          <input type="checkbox" data-mer="${code}" ${checked} />
           <span class="dot" style="background:${info.color}"></span>
           <div>
-            <span class="mer-name">${info.zh}</span>
-            <span class="mer-meta">${code} ・ ${info.count} 穴 ・ ${info.clock}</span>
+            <span class="mer-name">${meridianLabel(code)}</span>
+            <span class="mer-meta">${code} ・ ${info.count} ${t('mer_pts_suffix')} ・ ${meridianClockLabel(code)}</span>
           </div>
         </label>
-        <button class="only-btn" data-only="${code}">單看</button>
+        <button class="only-btn" data-only="${code}">${t('mer_only')}</button>
       `;
       row.querySelector('input').addEventListener('change', (e) => {
         if (e.target.checked) state.visibleMeridians.add(code);
@@ -2580,7 +2830,7 @@ function buildLeftPanels() {
   }
 
   // Beginner & Neuroscience Evidence list + Neuro Quick Banner Chips
-  renderBeginnerList(false);
+  renderBeginnerList(state.onlyNeuroBeginner);
 
   const quickChipsEl = document.getElementById('neuro-quick-chips');
   if (quickChipsEl && neuroData) {
@@ -2592,7 +2842,7 @@ function buildLeftPanels() {
       if (!pInfo || !ev) continue;
       const chip = document.createElement('button');
       chip.className = 'neuro-chip';
-      chip.textContent = `${ev.level === 'strong' ? '🟣' : '🔵'} ${pInfo.zh} ${code}`;
+      chip.textContent = `${ev.level === 'strong' ? '🟣' : '🔵'} ${pointDisplayName(code)} ${code}`;
       chip.addEventListener('click', () => {
         const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);
         if (pt) selectPoint(pt, true);
@@ -2601,7 +2851,7 @@ function buildLeftPanels() {
     }
     const allChip = document.createElement('button');
     allChip.className = 'neuro-chip list-chip';
-    allChip.textContent = '📋 全部 27 實證穴清單';
+    allChip.textContent = t('neuro_all_27');
     allChip.addEventListener('click', () => {
       document.querySelector('[data-tab="beginner"]')?.click();
       renderBeginnerList(true);
@@ -2610,9 +2860,6 @@ function buildLeftPanels() {
     });
     quickChipsEl.appendChild(allChip);
   }
-
-  document.getElementById('btn-beg-all')?.addEventListener('click', () => renderBeginnerList(false));
-  document.getElementById('btn-beg-neuro')?.addEventListener('click', () => renderBeginnerList(true));
 
   const tungChipsEl = document.getElementById('tung-quick-chips');
   if (tungChipsEl && tungData) {
@@ -2637,7 +2884,7 @@ function buildLeftPanels() {
     for (const item of featuredTung) {
       const chip = document.createElement('button');
       chip.className = 'tung-chip';
-      chip.textContent = item.label;
+      chip.textContent = isEn() ? (TUNG_CHIPS_EN[item.code] || item.label) : item.label;
       chip.addEventListener('click', () => {
         const tp = tungById.get(`T${item.code}_L`) || tungById.get(`T${item.code}_M`);
         if (tp) selectTungPoint(tp, true);
@@ -2649,7 +2896,10 @@ function buildLeftPanels() {
   // 27 B-cun Rulers
   const rulerList = document.getElementById('ruler-list');
   rulerList.innerHTML = '';
-  const regions = [...new Set(rulersRaw.rulers.map((r) => twDict.rulers[r.id]?.region || r.region_zh))];
+  const getRulerReg = (r) => isEn()
+    ? (r.region ? r.region.replace(/\b\w/g, (c) => c.toUpperCase()) : r.region_zh)
+    : (twDict.rulers[r.id]?.region || r.region_zh);
+  const regions = [...new Set(rulersRaw.rulers.map(getRulerReg))];
   for (const reg of regions) {
     const h = document.createElement('div');
     h.className = 'mer-group-title';
@@ -2658,18 +2908,20 @@ function buildLeftPanels() {
 
     for (const r of rulersRaw.rulers) {
       const rTw = twDict.rulers[r.id];
-      if ((rTw?.region || r.region_zh) !== reg) continue;
-      // Skip duplicate _R entries visually if _L exists, or show side nicely
-      const sideSuffix = r.id.endsWith('_L') ? '（左）' : r.id.endsWith('_R') ? '（右）' : '';
+      if (getRulerReg(r) !== reg) continue;
+      const sideSuffix = r.id.endsWith('_L') ? ` (${t('side_L')})` : r.id.endsWith('_R') ? ` (${t('side_R')})` : '';
+      const rLabel = isEn() ? (r.label_en || rTw?.label || r.label_zh) : (rTw?.label || r.label_zh);
+      const fNote = isEn() ? (rTw?.note_female_en || rTw?.note_female) : rTw?.note_female;
+      const checked = state.activeRulers.has(r.id) ? 'checked' : '';
       const div = document.createElement('div');
       div.className = 'ruler-item';
       div.innerHTML = `
         <label>
-          <input type="checkbox" data-ruler="${r.id}" />
-          <span>${rTw?.label || r.label_zh}${sideSuffix}</span>
-          <span class="ruler-cun">${r.cun} 寸</span>
+          <input type="checkbox" data-ruler="${r.id}" ${checked} />
+          <span>${rLabel}${sideSuffix}</span>
+          <span class="ruler-cun">${r.cun} ${t('cun_unit')}</span>
         </label>
-        ${rTw?.note_female ? `<div class="ruler-note" style="color:#f9a8d4">${rTw.note_female}</div>` : ''}
+        ${fNote ? `<div class="ruler-note" style="color:#f9a8d4">${fNote}</div>` : ''}
       `;
       div.querySelector('input').addEventListener('change', (e) => {
         if (e.target.checked) state.activeRulers.add(r.id);
@@ -2682,6 +2934,7 @@ function buildLeftPanels() {
 }
 
 function renderBeginnerList(onlyNeuro = false) {
+  state.onlyNeuroBeginner = onlyNeuro;
   document.getElementById('btn-beg-all')?.classList.toggle('active-filter', !onlyNeuro);
   document.getElementById('btn-beg-neuro')?.classList.toggle('active-filter', onlyNeuro);
   const begList = document.getElementById('beginner-list');
@@ -2707,14 +2960,15 @@ function renderBeginnerList(onlyNeuro = false) {
     const btn = document.createElement('button');
     btn.className = 'beg-btn';
     const neuroBadge = ev
-      ? `<span class="beg-neuro-tag ${ev.level}">${ev.level === 'strong' ? '🟣 頂級實證' : '🔵 節段／影像實證'}</span>`
+      ? `<span class="beg-neuro-tag ${ev.level}">${ev.level === 'strong' ? t('beg_badge_strong') : t('beg_badge_mod')}</span>`
       : '';
+    const tagTxt = isEn() ? (info.tag_en || info.tag || (ev ? ev.segment : '')) : (info.tag || (ev ? ev.segment : ''));
     btn.innerHTML = `
       <div class="beg-top">
-        <span class="beg-name">${info.zh}</span>
+        <span class="beg-name">${pointDisplayName(code, info.zh)}</span>
         <span class="beg-code">${code}</span>
       </div>
-      <div class="beg-tag">${info.tag || (ev ? ev.segment : '')}</div>
+      <div class="beg-tag">${tagTxt}</div>
       ${neuroBadge}
     `;
     btn.addEventListener('click', () => {
@@ -2760,12 +3014,17 @@ function setupSearch() {
 
     // 1. Meridians
     for (const [code, m] of Object.entries(twDict.meridians)) {
-      if (m.zh.includes(q) || m.short.includes(q) || code.toLowerCase() === q) {
+      if (
+        m.zh.includes(q) ||
+        m.short.includes(q) ||
+        (m.en && m.en.toLowerCase().includes(q)) ||
+        code.toLowerCase() === q
+      ) {
         hits.push({
           type: 'meridian',
-          title: m.zh,
-          sub: `${code} ・ 共 ${m.count} 穴 ・ 只顯示此經絡`,
-          badge: '經絡',
+          title: meridianLabel(code),
+          sub: t('search_mer_sub', { code, count: m.count }),
+          badge: t('badge_meridian'),
           badgeClass: 'badge-meridian',
           action: () => isolateMeridian(code),
         });
@@ -2779,13 +3038,12 @@ function setupSearch() {
         code.toLowerCase().includes(q) ||
         info.pinyin.toLowerCase().includes(q)
       ) {
-        const m = twDict.meridians[info.meridian];
         const hasEv = Boolean(neuroData?.evidence?.[code]);
         hits.push({
           type: 'point',
-          title: `${info.zh}（${code}）${hasEv ? ' 🧠' : ''}`,
-          sub: `${m?.zh || info.meridian} ・ ${info.pinyin}${hasEv ? ' ・ 有神經科學實證' : ''}`,
-          badge: hasEv ? '🧠 實證穴' : '穴位',
+          title: `${pointDisplayName(code, info.zh)} (${code})${hasEv ? ' 🧠' : ''}`,
+          sub: `${meridianLabel(info.meridian)} ・ ${isEn() ? info.zh : info.pinyin}${hasEv ? t('search_neuro_suffix') : ''}`,
+          badge: hasEv ? t('badge_neuro_pt') : t('badge_point'),
           badgeClass: 'badge-point',
           action: () => {
             const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);
@@ -2804,14 +3062,15 @@ function setupSearch() {
           tp.zh.toLowerCase().includes(q) ||
           tp.code.toLowerCase().includes(q) ||
           tp.pinyin.toLowerCase().includes(q) ||
-          tp.group.toLowerCase().includes(q)
+          tp.group.toLowerCase().includes(q) ||
+          (tp.group_en && tp.group_en.toLowerCase().includes(q))
         ) {
           seenT.add(tp.code);
           hits.push({
             type: 'tung',
-            title: `☯ ${tp.zh}（${tp.code}）`,
-            sub: `${tp.zone_zh} ・ ${tp.group}`,
-            badge: '董氏奇穴',
+            title: `☯ ${tungDisplayName(tp)} (${tp.code})`,
+            sub: `${tungZoneLabel(tp)} ・ ${tungGroupLabel(tp)}`,
+            badge: t('badge_tung'),
             badgeClass: 'badge-tung-search',
             action: () => {
               const target = tungById.get(`T${tp.code}_L`) || tungById.get(`T${tp.code}_M`);
@@ -2831,12 +3090,12 @@ function setupSearch() {
         if (seenM.has(p.base)) continue;
         if (p.zh.toLowerCase().includes(q) || p.base.toLowerCase().includes(q)) {
           seenM.add(p.base);
-          const dLbl = p.depth ? `・${DEPTH_LABELS[p.depth]}` : '';
+          const dLbl = p.depth ? `・${getDepthLabel(p.depth)}` : '';
           hits.push({
             type: 'muscle',
-            title: p.zh,
-            sub: `${p.base}（${p.side}${dLbl}）`,
-            badge: '肌肉',
+            title: partPrimaryName(p),
+            sub: `${partSecondaryName(p)} (${getSideLabel(p.name)}${dLbl})`,
+            badge: t('badge_muscle'),
             badgeClass: 'badge-muscle',
             action: () => selectAnatomy(lyrKey, p, true),
           });
@@ -2853,9 +3112,9 @@ function setupSearch() {
           seenB.add(p.base);
           hits.push({
             type: 'bone',
-            title: p.zh,
-            sub: `${p.base}（${p.side}）`,
-            badge: '骨骼',
+            title: partPrimaryName(p),
+            sub: `${partSecondaryName(p)} (${getSideLabel(p.name)})`,
+            badge: t('badge_bone'),
             badgeClass: 'badge-bone',
             action: () => selectAnatomy('bone', p, true),
           });
@@ -2871,17 +3130,17 @@ function setupSearch() {
         if (seenO.has(base)) continue;
         if (info.zh.toLowerCase().includes(q) || base.toLowerCase().includes(q)) {
           seenO.add(base);
-          const sysZh = organData.systems[info.sys]?.zh || '內臟';
+          const sys = organData.systems[info.sys];
+          const sysLabel = isEn() ? (sys?.en || t('badge_organ')) : (sys?.zh || t('badge_organ'));
           hits.push({
             type: 'organ',
-            title: info.zh,
-            sub: `${base} ・ ${sysZh}`,
-            badge: '內臟',
+            title: isEn() ? base : info.zh,
+            sub: `${isEn() ? info.zh : base} ・ ${sysLabel}`,
+            badge: t('badge_organ'),
             badgeClass: 'badge-organ',
             action: async () => {
               document.getElementById('chk-organ').checked = true;
               await loadOrganLayer();
-              // Hide muscles briefly so internal organ is clearly visible!
               document.getElementById('chk-muscle').checked = false;
               syncMuscleVisibility();
               const match = layers.organ_core?.parts.find((p) => p.base === base);
@@ -2892,9 +3151,42 @@ function setupSearch() {
       }
     }
 
+    // 6. Ligaments & Cartilage (auto-loads ligament layer on click!)
+    if (ligamentData) {
+      const seenL = new Set();
+      for (const [base, info] of Object.entries(ligamentData.structures)) {
+        if (seenL.has(base)) continue;
+        if (info.zh.toLowerCase().includes(q) || base.toLowerCase().includes(q)) {
+          seenL.add(base);
+          const catObj = ligamentData.categories[info.cat];
+          const catLabel = isEn() ? (catObj?.en || t('badge_ligament')) : (catObj?.zh || t('badge_ligament'));
+          hits.push({
+            type: 'ligament',
+            title: isEn() ? base : info.zh,
+            sub: `${isEn() ? info.zh : base} ・ ${catLabel}`,
+            badge: catLabel,
+            badgeClass: 'badge-ligament',
+            action: async () => {
+              document.getElementById('chk-ligament').checked = true;
+              if (info.capsule) {
+                state.showLigamentCapsule = true;
+                document.getElementById('chk-show-ligament-capsule').checked = true;
+              }
+              await loadLigamentLayer();
+              document.getElementById('chk-muscle').checked = false;
+              syncMuscleVisibility();
+              const targetKey = info.capsule ? 'ligament_capsule' : 'ligament_core';
+              const match = layers[targetKey]?.parts.find((p) => p.base === base);
+              if (match) selectAnatomy(targetKey, match, true);
+            },
+          });
+        }
+      }
+    }
+
     const top = hits.slice(0, 28);
     if (top.length === 0) {
-      resultsEl.innerHTML = `<div class="search-item"><span class="search-item-sub">找不到符合「${input.value}」的穴位、肌肉或骨骼</span></div>`;
+      resultsEl.innerHTML = `<div class="search-item"><span class="search-item-sub">${t('search_empty', { q: input.value })}</span></div>`;
     } else {
       resultsEl.innerHTML = '';
       for (const item of top) {
@@ -2943,23 +3235,28 @@ function showTooltip(hit, clientX, clientY) {
   const rect = container.getBoundingClientRect();
   let main = '', sub = '';
   if (hit.type === 'tung') {
-    main = `☯ ${hit.point.zh}（董氏 ${hit.point.code}）`;
-    sub = `${hit.point.zone_zh} ・ ${hit.point.group}`;
+    main = `☯ ${tungDisplayName(hit.point)} (${hit.point.code})`;
+    sub = `${tungZoneLabel(hit.point)} ・ ${tungGroupLabel(hit.point)}`;
   } else if (hit.type === 'point') {
-    const pTw = twDict.points[hit.point.code];
-    const mTw = twDict.meridians[hit.point.meridian];
-    main = `${pTw?.zh || hit.point.name_zh}（${hit.point.code}）`;
-    sub = `${mTw?.zh || ''} ・ ${getSideCodeLabel(hit.point.side)}`;
+    main = `${pointDisplayName(hit.point.code, hit.point.name_zh)} (${hit.point.code})`;
+    sub = `${meridianLabel(hit.point.meridian)} ・ ${getSideCodeLabel(hit.point.side)}`;
   } else if (hit.type === 'muscle') {
-    const dLbl = hit.part.depth ? ` ・ ${DEPTH_LABELS[hit.part.depth]}` : '';
-    main = `💪 ${hit.part.zh}（${hit.part.side}）`;
-    sub = `${hit.part.base}${dLbl}`;
+    const dLbl = hit.part.depth ? ` ・ ${getDepthLabel(hit.part.depth)}` : '';
+    main = `💪 ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
+    sub = `${partSecondaryName(hit.part)}${dLbl}`;
   } else if (hit.type === 'organ') {
-    main = `🫀 ${hit.part.zh}（${hit.part.side}）`;
-    sub = `${hit.part.base} ・ ${hit.part.sysZh || '內臟'}`;
+    const sys = organData?.systems?.[hit.part.sys];
+    const sysLbl = isEn() ? (sys?.en || t('badge_organ')) : (sys?.zh || t('badge_organ'));
+    main = `🫀 ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
+    sub = `${partSecondaryName(hit.part)} ・ ${sysLbl}`;
+  } else if (hit.type === 'ligament') {
+    const cat = ligamentData?.categories?.[hit.part.cat];
+    const catLbl = isEn() ? (cat?.en || t('badge_ligament')) : (cat?.zh || t('badge_ligament'));
+    main = `🔗 ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
+    sub = `${partSecondaryName(hit.part)} ・ ${catLbl}`;
   } else if (hit.type === 'bone') {
-    main = `🦴 ${hit.part.zh}（${hit.part.side}）`;
-    sub = hit.part.base;
+    main = `🦴 ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
+    sub = partSecondaryName(hit.part);
   }
   tooltipEl.innerHTML = `<strong>${main}</strong><span class="tt-sub">${sub}</span>`;
   tooltipEl.style.left = `${Math.min(rect.width - 220, clientX - rect.left + 14)}px`;
@@ -3027,20 +3324,22 @@ function updateSelectedPin() {
   if (state.selected.type === 'tung') {
     const tp = state.selected.point;
     pos3 = warpFemaleJS(tp.pos[0], tp.pos[1], tp.pos[2], state.femaleT, false);
-    text = `☯ ${tp.zh} (${tp.code})`;
+    text = `☯ ${tungDisplayName(tp)} (${tp.code})`;
   } else if (state.selected.type === 'point') {
     const p = state.selected.point;
     pos3 = warpFemaleJS(p.pos[0], p.pos[1], p.pos[2], state.femaleT, false);
-    text = `${twDict.points[p.code]?.zh || p.name_zh} (${p.code})`;
+    text = `${pointDisplayName(p.code, p.name_zh)} (${p.code})`;
   } else {
     const centers = state.selected.type === 'bone'
       ? proxData.bone_centers
       : state.selected.type === 'organ'
         ? (organData?.centers || {})
-        : proxData.muscle_centers;
+        : state.selected.type === 'ligament'
+          ? (ligamentData?.centers || {})
+          : proxData.muscle_centers;
     const c = centers[state.selected.part.name];
     if (c) pos3 = warpFemaleJS(c[0], c[1], c[2], state.femaleT, false);
-    text = `${state.selected.part.zh}（${state.selected.part.side}）`;
+    text = `${partPrimaryName(state.selected.part)} (${getSideLabel(state.selected.part.name)})`;
   }
   if (!pos3) {
     pinEl.classList.add('hidden');
@@ -3062,6 +3361,38 @@ function updateSelectedPin() {
 // ============================================================================
 // 12. Wire All Controls & Gender Switch
 // ============================================================================
+function setLanguage(lang) {
+  state.lang = lang === 'en' ? 'en' : 'zh';
+  try { localStorage.setItem('acu361_lang', state.lang); } catch (_) {}
+  document.getElementById('btn-lang-zh')?.classList.toggle('active', state.lang === 'zh');
+  document.getElementById('btn-lang-en')?.classList.toggle('active', state.lang === 'en');
+  applyStaticI18n(state.lang);
+
+  // Sync dynamic labels & mode pills
+  const neuroPill = document.getElementById('btn-neuro-toggle');
+  if (neuroPill) neuroPill.textContent = state.neuroMode ? t('btn_neuro_on') : t('btn_neuro_off');
+  const tungPill = document.getElementById('btn-tung-toggle');
+  if (tungPill) tungPill.textContent = state.tungMode ? t('btn_tung_on') : t('btn_tung_off');
+
+  refreshAllLayerStatuses();
+  syncMuscleVisibility();
+  updatePerfBadge();
+  if (twDict && rulersRaw) buildLeftPanels();
+
+  if (state.selected) {
+    if (state.selected.type === 'point') {
+      if (state.neuroMode) buildNeuroOverlayForPoint(state.selected.point);
+      renderPointInspector(state.selected.point);
+    } else if (state.selected.type === 'tung') {
+      renderTungInspector(state.selected.point);
+    } else {
+      renderAnatomyInspector(state.selected.layerKey, state.selected.part);
+    }
+    updateSelectedPin();
+  }
+  requestRender();
+}
+
 function setGender(gender) {
   state.gender = gender;
   state.femaleTarget = gender === 'female' ? 1.0 : 0.0;
@@ -3105,9 +3436,17 @@ function wireUIEvents() {
     document.getElementById('line-banner')?.classList.add('hidden');
   });
 
+  // Language switch
+  document.getElementById('btn-lang-zh')?.addEventListener('click', () => setLanguage('zh'));
+  document.getElementById('btn-lang-en')?.addEventListener('click', () => setLanguage('en'));
+
   // Gender switch
   document.getElementById('btn-gender-male').addEventListener('click', () => setGender('male'));
   document.getElementById('btn-gender-female').addEventListener('click', () => setGender('female'));
+
+  // Beginner / Evidence filter buttons
+  document.getElementById('btn-beg-all')?.addEventListener('click', () => renderBeginnerList(false));
+  document.getElementById('btn-beg-neuro')?.addEventListener('click', () => renderBeginnerList(true));
 
   // Camera presets
   document.querySelectorAll('.cam-presets .chip-btn').forEach((btn) => {
@@ -3206,8 +3545,26 @@ function wireUIEvents() {
     }
   });
 
+  // Ligament & Cartilage layer + joint capsule toggle
+  document.getElementById('chk-ligament').addEventListener('change', (e) => {
+    if (e.target.checked) {
+      loadLigamentLayer();
+    } else {
+      syncLigamentVisibility();
+    }
+  });
+  document.getElementById('chk-show-ligament-capsule').addEventListener('change', (e) => {
+    state.showLigamentCapsule = e.target.checked;
+    if (e.target.checked && !layers.ligament_core) {
+      document.getElementById('chk-ligament').checked = true;
+      loadLigamentLayer();
+    } else {
+      syncLigamentVisibility();
+    }
+  });
+
   // Optional lazy-loaded layers
-  for (const key of ['ligament', 'vessel', 'nerve']) {
+  for (const key of ['vessel', 'nerve']) {
     document.getElementById(`chk-${key}`).addEventListener('change', (e) => {
       if (e.target.checked) {
         loadOptionalLayer(key);
@@ -3327,7 +3684,7 @@ function wireUIEvents() {
 function updatePerfBadge() {
   const calls = renderer.info.render.calls;
   const tris = Math.round(renderer.info.render.triangles / 1000);
-  document.getElementById('perf-badge').textContent = `⚡ ${calls} 批次繪製 ・ ${tris}K 面`;
+  document.getElementById('perf-badge').textContent = t('perf_fmt', { calls, tris });
 }
 
 function onResize() {
@@ -3404,15 +3761,25 @@ function animate(now) {
 // 14. Bootstrap
 // ============================================================================
 async function init() {
+  const params = new URLSearchParams(window.location.search);
+  const qLang = params.get('lang');
+  if (qLang === 'en' || qLang === 'zh') {
+    state.lang = qLang;
+  }
+  document.getElementById('btn-lang-zh')?.classList.toggle('active', state.lang === 'zh');
+  document.getElementById('btn-lang-en')?.classList.toggle('active', state.lang === 'en');
+  applyStaticI18n(state.lang);
+
   const loadText = document.getElementById('loading-text');
   try {
-    loadText.textContent = '載入繁體中文經絡・穴位與解剖索引…';
-    const [twRes, proxRes, neuroRes, tungRes, organRes, ptsRes, merRes, rulRes] = await Promise.all([
+    loadText.textContent = t('loading_index');
+    const [twRes, proxRes, neuroRes, tungRes, organRes, ligRes, ptsRes, merRes, rulRes] = await Promise.all([
       fetch('./data/tw_dictionary.json').then((r) => r.json()),
       fetch('./data/anatomy_proximity.json').then((r) => r.json()),
       fetch('./data/neuro_evidence.json').then((r) => r.json()),
       fetch('./data/tung_points.json').then((r) => r.json()),
       fetch('./data/organ_dictionary.json').then((r) => r.json()),
+      fetch('./data/ligament_dictionary.json').then((r) => r.json()),
       fetch('./data/points.json').then((r) => r.json()),
       fetch('./data/meridians.json').then((r) => r.json()),
       fetch('./data/rulers.json').then((r) => r.json()),
@@ -3423,6 +3790,7 @@ async function init() {
     neuroData = neuroRes;
     tungData = tungRes;
     organData = organRes;
+    ligamentData = ligRes;
     for (const tp of tungData.points) tungById.set(tp.id, tp);
     meridiansRaw = merRes;
     rulersRaw = rulRes;
@@ -3440,7 +3808,7 @@ async function init() {
     setupSearch();
     wireUIEvents();
 
-    loadText.textContent = '載入 3D 表皮、穴位與 14 經絡路線…';
+    loadText.textContent = t('loading_mesh');
     await loadSkinLayer();
     buildAcupoints();
     buildMeridians();
@@ -3454,8 +3822,7 @@ async function init() {
     // Load Muscle & Bone layers immediately in background (batched into 2 draw calls!)
     await Promise.all([loadMuscleLayer(), loadBoneLayer()]);
 
-    // Optional URL deep-link support (e.g. ?gender=female&point=CV17_M)
-    const params = new URLSearchParams(window.location.search);
+    // Optional URL deep-link support (e.g. ?gender=female&point=CV17_M&lang=en&ligament=1)
     if (params.get('gender') === 'female') {
       state.femaleT = 1.0;
       setGender('female');
@@ -3474,6 +3841,19 @@ async function init() {
       syncMuscleVisibility();
       await loadOrganLayer();
       animateCamera(CAM_PRESETS.chest.pos, CAM_PRESETS.chest.tgt, 10);
+    }
+    if (params.get('ligament') === '1') {
+      document.getElementById('chk-ligament').checked = true;
+      document.getElementById('chk-muscle').checked = false;
+      syncMuscleVisibility();
+      await loadLigamentLayer();
+      const acl = layers.ligament_core?.parts.find((p) => p.name === 'Anterior cruciate ligament.l');
+      if (acl) {
+        selectAnatomy('ligament_core', acl, false);
+        animateCamera([230, 480, 310], [72, 435, -35], 10);
+      } else {
+        animateCamera(CAM_PRESETS.leg.pos, CAM_PRESETS.leg.tgt, 10);
+      }
     }
     const qTung = params.get('tung_point');
     if (qTung && tungById.has(qTung)) {
