@@ -101,6 +101,8 @@ const state = {
   showBothSides: true,
   showFemaleGuides: false,
   neuroMode: false,
+  tungMode: false,
+  tungOnly: false,
   prevNerveChecked: false,
   showLabels: true,
   visibleMeridians: new Set(),
@@ -122,6 +124,8 @@ const DEPTH_LABELS = { 1: '第1層・表淺', 2: '第2層・中層', 3: '第3層
 let twDict = null;
 let proxData = null;
 let neuroData = null;
+let tungData = null;
+let tungById = new Map();
 let allPoints = [];
 let pointById = new Map();
 let pointsByMeridian = new Map();
@@ -146,6 +150,9 @@ let meridianGroups = new Map(); // merCode -> THREE.Group
 let rulerGroup = new THREE.Group();
 let femaleGuideGroup = new THREE.Group();
 let neuroGroup = new THREE.Group();
+let tungGroup = new THREE.Group();
+let tungInstanced = null;
+let tungDaomaGroup = new THREE.Group();
 let activeNeuroPulses = []; // { mesh, curve, offset }
 let activeNeuroPinData = []; // { pos3: [x,y,z], label, color, isSpine, offsetY }
 let skinMesh = null;
@@ -229,6 +236,8 @@ scene.add(rimLight);
 scene.add(rulerGroup);
 scene.add(femaleGuideGroup);
 scene.add(neuroGroup);
+scene.add(tungGroup);
+tungGroup.add(tungDaomaGroup);
 
 // Adaptive DPR for locked 60+ FPS during orbit drags
 let dprRestoreTimer = null;
@@ -930,6 +939,312 @@ function updateMeridianVisibility() {
   requestRender();
 }
 
+function buildTungLayer() {
+  if (!tungData || !tungData.points.length) return;
+  const geo = new THREE.OctahedronGeometry(5.6, 0);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.25,
+    metalness: 0.18,
+    emissive: 0x064e3b,
+    emissiveIntensity: 0.48,
+  });
+  tungInstanced = new THREE.InstancedMesh(geo, mat, tungData.points.length);
+  tungInstanced.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  tungInstanced.renderOrder = 22;
+  tungGroup.add(tungInstanced);
+  tungGroup.visible = state.tungMode;
+
+  updateTungInstances();
+  rebuildTungDaomaLines();
+}
+
+function isTungVisible(tp) {
+  if (!state.tungMode) return false;
+  if (!state.showBothSides && tp.side === 'R') return false;
+  return true;
+}
+
+function updateTungInstances() {
+  if (!tungInstanced || !tungData) return;
+  const selId = state.selected?.type === 'tung' ? state.selected.point.id : null;
+  const hovId = state.hovered?.type === 'tung' ? state.hovered.point.id : null;
+  const selGroup = state.selected?.type === 'tung' ? state.selected.point.group : null;
+  let selPos = null;
+
+  for (let i = 0; i < tungData.points.length; i++) {
+    const tp = tungData.points[i];
+    if (!isTungVisible(tp)) {
+      dummyObj.position.set(0, -99999, 0);
+      dummyObj.scale.setScalar(0.0001);
+      dummyObj.updateMatrix();
+      tungInstanced.setMatrixAt(i, dummyObj.matrix);
+      continue;
+    }
+    const [wx, wy, wz] = warpFemaleJS(tp.pos[0], tp.pos[1], tp.pos[2], state.femaleT, false);
+    dummyObj.position.set(wx, wy, wz);
+    const isSel = tp.id === selId;
+    const isHov = tp.id === hovId;
+    const isSameGroup = selGroup && tp.group === selGroup && tp.side === state.selected.point.side;
+    const scale = isSel ? 1.9 : isHov ? 1.65 : isSameGroup ? 1.45 : 1.15;
+    dummyObj.scale.setScalar(scale);
+    dummyObj.rotation.set(0, Math.PI / 4, 0);
+    dummyObj.updateMatrix();
+    tungInstanced.setMatrixAt(i, dummyObj.matrix);
+
+    if (isSel) {
+      tmpColor.setHex(0xfef08a);
+      selPos = [wx, wy, wz];
+    } else if (isHov) {
+      tmpColor.setHex(0xffffff);
+    } else if (isSameGroup) {
+      tmpColor.setHex(0x6ee7b7);
+    } else {
+      tmpColor.setHex(0x10b981);
+    }
+    tungInstanced.setColorAt(i, tmpColor);
+  }
+  dummyObj.rotation.set(0, 0, 0);
+  tungInstanced.instanceMatrix.needsUpdate = true;
+  if (tungInstanced.instanceColor) tungInstanced.instanceColor.needsUpdate = true;
+
+  if (selPos) {
+    pointHighlightRing.position.set(selPos[0], selPos[1], selPos[2]);
+    pointHighlightRing.visible = true;
+  }
+  requestRender();
+}
+
+function rebuildTungDaomaLines() {
+  tungDaomaGroup.clear();
+  if (!tungData || !state.tungMode) return;
+  const mat = new THREE.MeshBasicMaterial({
+    color: 0x34d399,
+    transparent: true,
+    opacity: 0.85,
+  });
+  for (const g of tungData.daoma_groups || []) {
+    if (!state.showBothSides && g.side === 'R') continue;
+    if (!g.points || g.points.length < 2) continue;
+    const vecs = g.points.map((p) => {
+      const [wx, wy, wz] = warpFemaleJS(p[0], p[1], p[2], state.femaleT, false);
+      return new THREE.Vector3(wx, wy, wz);
+    });
+    const curve = new THREE.CatmullRomCurve3(vecs);
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 20, 1.8, 6, false), mat);
+    tube.renderOrder = 21;
+    tungDaomaGroup.add(tube);
+  }
+  requestRender();
+}
+
+function setTungMode(enabled) {
+  state.tungMode = enabled;
+  document.getElementById('chk-tung-mode').checked = enabled;
+  const pill = document.getElementById('btn-tung-toggle');
+  if (pill) {
+    pill.textContent = enabled ? '☯ 董氏奇穴：開' : '☯ 董氏奇穴：關';
+    pill.classList.toggle('pill-tung-on', enabled);
+  }
+  tungGroup.visible = enabled;
+  document.getElementById('tung-banner')?.classList.toggle('hidden', !enabled);
+  if (enabled && state.neuroMode) {
+    setNeuroMode(false);
+  }
+  if (enabled) {
+    updateTungInstances();
+    rebuildTungDaomaLines();
+  } else {
+    if (state.tungOnly) {
+      state.tungOnly = false;
+      document.getElementById('chk-tung-only').checked = false;
+      state.showPoints = true;
+      state.showMeridians = true;
+      document.getElementById('chk-points').checked = true;
+      document.getElementById('chk-meridians').checked = true;
+      updateMeridianVisibility();
+      updateAcupointInstances();
+    }
+    if (state.selected?.type === 'tung') clearSelection();
+  }
+  updatePerfBadge();
+  requestRender();
+}
+
+function selectTungPoint(tp, fly = true) {
+  if (!state.tungMode) setTungMode(true);
+  clearIsolation();
+  clearHighlights();
+  clearNeuroOverlay();
+  state.selected = { type: 'tung', point: tp };
+
+  if (tp.side === 'R' && !state.showBothSides) {
+    state.showBothSides = true;
+    document.getElementById('chk-side-both').checked = true;
+    rebuildTungDaomaLines();
+  }
+
+  const nearbyMuscles = tp.nearby_muscles || [];
+  const auxSlotUsed = {};
+  nearbyMuscles.slice(0, 3).forEach((m, idx) => {
+    const entry = findMuscleEntry(m.name);
+    if (!entry) return;
+    const lyr = layers[entry.layerKey];
+    if (idx === 0) {
+      lyr.uniforms.uSelectId.value = entry.id;
+    } else {
+      const slot = auxSlotUsed[entry.layerKey] || 0;
+      if (slot === 0) lyr.uniforms.uAux0.value = entry.id;
+      else if (slot === 1) lyr.uniforms.uAux1.value = entry.id;
+      else if (slot === 2) lyr.uniforms.uAux2.value = entry.id;
+      auxSlotUsed[entry.layerKey] = slot + 1;
+    }
+  });
+  if (layers.bone && tp.nearest_bone) {
+    const bid = layers.bone.nameToId.get(tp.nearest_bone);
+    if (bid !== undefined) layers.bone.uniforms.uAux0.value = bid;
+  }
+
+  updateAcupointInstances();
+  updateTungInstances();
+  renderTungInspector(tp);
+  document.getElementById('btn-clear-selection').classList.remove('hidden');
+
+  if (fly) {
+    const [wx, wy, wz] = warpFemaleJS(tp.pos[0], tp.pos[1], tp.pos[2], state.femaleT, false);
+    const target = new THREE.Vector3(wx, wy, wz);
+    const out = new THREE.Vector3(wx * 0.9, 0, wz);
+    if (out.lengthSq() < 100) out.set(0, 0, wz >= -15 ? 1 : -1);
+    out.normalize();
+    const dist = tp.zone === '11' || tp.zone === '22' || tp.zone === '66' ? 360 : 480;
+    const camPos = target.clone().add(out.multiplyScalar(dist)).add(new THREE.Vector3(0, 55, 0));
+    animateCamera(camPos, target);
+  }
+  requestRender();
+}
+
+function renderTungInspector(tp) {
+  const boneBase = tp.nearest_bone ? stripSide(tp.nearest_bone) : '';
+  const boneZh = boneBase ? (twDict.bones[boneBase] || boneBase) : '無資料';
+  const boneSide = tp.nearest_bone ? getSideLabel(tp.nearest_bone) : '';
+  const siblings = (tungData?.points || []).filter(
+    (x) => x.group === tp.group && x.side === tp.side && x.id !== tp.id
+  );
+
+  let html = `
+    <div class="insp-header">
+      <div class="insp-badges">
+        <span class="tag" style="background:rgba(16,185,129,0.22);color:#6ee7b7">☯ 董氏奇穴</span>
+        <span class="tag">${tp.zone_zh}</span>
+        <span class="tag">${tp.code}</span>
+        <span class="tag">${getSideCodeLabel(tp.side)}</span>
+      </div>
+      <div class="insp-title">${tp.zh}</div>
+      <div class="insp-sub">${tp.pinyin} ・ ${tp.group}</div>
+      ${siblings.length > 0 ? `
+        <div class="insp-actions">
+          ${siblings.map((s) => `<button class="act-btn" data-jump-tung="${s.id}">倒馬配穴：${s.zh} (${s.code})</button>`).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+
+  html += `
+    <div class="insp-box tung-box">
+      <h4>✋ 董氏取穴定位與主治</h4>
+      <p><b>位置：</b>${tp.loc}</p>
+      <p style="margin-top:6px"><b>臨床主治：</b>${tp.use}</p>
+      <p class="neuro-caveat">註：3D 座標係依董氏解剖骨標與 Z-Anatomy 體表投影建置，供學習辨識方位參考。</p>
+    </div>
+  `;
+
+  if (tp.caution) {
+    html += `
+      <div class="insp-box warn-box">
+        <h4>⚠️ 安全提醒</h4>
+        <p>${tp.caution}</p>
+      </div>
+    `;
+  }
+
+  const nearbyMuscles = tp.nearby_muscles || [];
+  html += `<div class="insp-box"><h4>💪 正下方／鄰近肌肉（滑過即亮、點擊可單獨標註）</h4><div class="struct-list">`;
+  if (nearbyMuscles.length === 0) {
+    html += `<p style="color:var(--text-sub)">此處緊貼骨面或肌腱。</p>`;
+  } else {
+    nearbyMuscles.forEach((m, idx) => {
+      const mBase = stripSide(m.name);
+      const mMeta = twDict.muscles[mBase];
+      const mZh = mMeta?.zh || mBase;
+      const mSide = getSideLabel(m.name);
+      const depthTxt = mMeta?.depth ? `・${DEPTH_LABELS[mMeta.depth]}` : '';
+      html += `
+        <button class="struct-btn" data-jump-muscle="${encodeURIComponent(m.name)}">
+          <div>
+            <span class="s-name">${mZh}（${mSide}） ${idx === 0 ? '★ 最近' : ''}</span>
+            <span class="s-en">${mBase}${depthTxt}</span>
+          </div>
+          <span class="s-dist">${m.dist_mm} mm</span>
+        </button>
+      `;
+    });
+  }
+  html += `</div></div>`;
+
+  html += `
+    <div class="insp-box">
+      <h4>🦴 最近骨性標誌（摸骨對照）</h4>
+      <div class="struct-list">
+        <button class="struct-btn" data-jump-bone="${encodeURIComponent(tp.nearest_bone || '')}">
+          <div>
+            <span class="s-name">${boneZh}（${boneSide}）</span>
+            <span class="s-en">${boneBase}</span>
+          </div>
+          <span class="s-dist">${tp.bone_distance_mm ?? '-'} mm</span>
+        </button>
+      </div>
+    </div>
+  `;
+
+  const box = document.getElementById('inspector-content');
+  box.innerHTML = html;
+  document.getElementById('inspector-empty').classList.add('hidden');
+  box.classList.remove('hidden');
+  openMobileSheet();
+  closeMobileDrawer();
+
+  box.querySelectorAll('[data-jump-tung]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = tungById.get(btn.dataset.jumpTung);
+      if (target) selectTungPoint(target, true);
+    });
+  });
+  box.querySelectorAll('[data-jump-muscle]').forEach((btn) => {
+    const mName = decodeURIComponent(btn.dataset.jumpMuscle);
+    btn.addEventListener('mouseenter', () => {
+      const entry = findMuscleEntry(mName);
+      if (entry) setHoverHighlight({ type: 'muscle', layerKey: entry.layerKey, part: entry.part });
+    });
+    btn.addEventListener('mouseleave', () => setHoverHighlight(null));
+    btn.addEventListener('click', () => {
+      const entry = findMuscleEntry(mName);
+      if (entry) selectAnatomy(entry.layerKey, entry.part, true);
+    });
+  });
+  box.querySelectorAll('[data-jump-bone]').forEach((btn) => {
+    const bName = decodeURIComponent(btn.dataset.jumpBone);
+    btn.addEventListener('mouseenter', () => {
+      const id = layers.bone?.nameToId.get(bName);
+      if (id !== undefined) setHoverHighlight({ type: 'bone', layerKey: 'bone', part: layers.bone.parts[id] });
+    });
+    btn.addEventListener('mouseleave', () => setHoverHighlight(null));
+    btn.addEventListener('click', () => {
+      const id = layers.bone?.nameToId.get(bName);
+      if (id !== undefined) selectAnatomy('bone', layers.bone.parts[id], true);
+    });
+  });
+}
+
 function buildFemaleGuides() {
   femaleGuideGroup.clear();
   const fg = twDict.female_guides;
@@ -1093,17 +1408,45 @@ function pickAnatomyGPU(mx, my, w, h) {
   return null;
 }
 
+function pickTungScreen(mx, my, w, h) {
+  if (!state.tungMode || !tungData) return null;
+  let best = null;
+  const hitR = isMobileViewport() ? 26 : 17;
+  let bestDist2 = hitR * hitR;
+  let bestZ = Infinity;
+
+  for (let i = 0; i < tungData.points.length; i++) {
+    const tp = tungData.points[i];
+    if (!isTungVisible(tp)) continue;
+    const [wx, wy, wz] = warpFemaleJS(tp.pos[0], tp.pos[1], tp.pos[2], state.femaleT, false);
+    projVec.set(wx, wy, wz).project(camera);
+    if (projVec.z < -1 || projVec.z > 1) continue;
+    const sx = (projVec.x * 0.5 + 0.5) * w;
+    const sy = (-projVec.y * 0.5 + 0.5) * h;
+    const d2 = (sx - mx) * (sx - mx) + (sy - my) * (sy - my);
+    if (d2 < bestDist2 && projVec.z < bestZ + 0.015) {
+      if (!best || projVec.z < bestZ - 0.005 || d2 < bestDist2 * 0.6) {
+        best = tp;
+        bestDist2 = d2;
+        bestZ = projVec.z;
+      }
+    }
+  }
+  return best;
+}
+
 function pickAtPointer(clientX, clientY) {
   const rect = renderer.domElement.getBoundingClientRect();
   const mx = clientX - rect.left;
   const my = clientY - rect.top;
   if (mx < 0 || my < 0 || mx > rect.width || my > rect.height) return null;
 
-  // 1. Prioritize acupoint hits when visible
+  const tp = pickTungScreen(mx, my, rect.width, rect.height);
+  if (tp) return { type: 'tung', point: tp };
+
   const pt = pickAcupointScreen(mx, my, rect.width, rect.height);
   if (pt) return { type: 'point', point: pt };
 
-  // 2. Fall back to 1x1 GPU ID-buffer pick across all 675 muscles & 246 bones
   return pickAnatomyGPU(mx, my, rect.width, rect.height);
 }
 
@@ -1142,6 +1485,7 @@ function setHoverHighlight(hit) {
         : -1;
   }
   updateAcupointInstances();
+  updateTungInstances();
   requestRender();
 }
 
@@ -1409,6 +1753,7 @@ function setNeuroMode(enabled) {
   document.getElementById('neuro-banner')?.classList.toggle('hidden', !enabled);
 
   if (enabled) {
+    if (state.tungMode) setTungMode(false);
     // Save user's current layer visibility so turning OFF restores everything cleanly
     state.preNeuroSnapshot = {
       nerve: document.getElementById('chk-nerve').checked,
@@ -2007,6 +2352,37 @@ function buildLeftPanels() {
   document.getElementById('btn-beg-all')?.addEventListener('click', () => renderBeginnerList(false));
   document.getElementById('btn-beg-neuro')?.addEventListener('click', () => renderBeginnerList(true));
 
+  const tungChipsEl = document.getElementById('tung-quick-chips');
+  if (tungChipsEl && tungData) {
+    const featuredTung = [
+      { code: '22.05', label: '靈骨＋大白' },
+      { code: '22.01', label: '重子＋重仙' },
+      { code: '22.06', label: '中白＋下白' },
+      { code: '11.24', label: '婦科／還巢' },
+      { code: '33.01', label: '其門三穴' },
+      { code: '33.11', label: '肝門／心門' },
+      { code: '66.04', label: '火主＋火硬' },
+      { code: '77.01', label: '正筋＋正宗' },
+      { code: '77.08', label: '四花上中下' },
+      { code: '77.17', label: '下三皇' },
+      { code: '88.01', label: '通關三穴' },
+      { code: '88.09', label: '通腎三穴' },
+      { code: '88.12', label: '上三黃' },
+      { code: '1010.08', label: '鎮靜' },
+    ];
+    tungChipsEl.innerHTML = '';
+    for (const item of featuredTung) {
+      const chip = document.createElement('button');
+      chip.className = 'tung-chip';
+      chip.textContent = item.label;
+      chip.addEventListener('click', () => {
+        const tp = tungById.get(`T${item.code}_L`) || tungById.get(`T${item.code}_M`);
+        if (tp) selectTungPoint(tp, true);
+      });
+      tungChipsEl.appendChild(chip);
+    }
+  }
+
   // 27 B-cun Rulers
   const rulerList = document.getElementById('ruler-list');
   rulerList.innerHTML = '';
@@ -2156,6 +2532,33 @@ function setupSearch() {
       }
     }
 
+    // 2b. Master Tung Acupoints
+    if (tungData) {
+      const seenT = new Set();
+      for (const tp of tungData.points) {
+        if (seenT.has(tp.code)) continue;
+        if (
+          tp.zh.toLowerCase().includes(q) ||
+          tp.code.toLowerCase().includes(q) ||
+          tp.pinyin.toLowerCase().includes(q) ||
+          tp.group.toLowerCase().includes(q)
+        ) {
+          seenT.add(tp.code);
+          hits.push({
+            type: 'tung',
+            title: `☯ ${tp.zh}（${tp.code}）`,
+            sub: `${tp.zone_zh} ・ ${tp.group}`,
+            badge: '董氏奇穴',
+            badgeClass: 'badge-tung-search',
+            action: () => {
+              const target = tungById.get(`T${tp.code}_L`) || tungById.get(`T${tp.code}_M`);
+              if (target) selectTungPoint(target, true);
+            },
+          });
+        }
+      }
+    }
+
     // 3. Muscles (across all 3 depth layers + fascia)
     const seenM = new Set();
     for (const lyrKey of MUSCLE_ALL_KEYS) {
@@ -2247,7 +2650,10 @@ function hideTooltip() {
 function showTooltip(hit, clientX, clientY) {
   const rect = container.getBoundingClientRect();
   let main = '', sub = '';
-  if (hit.type === 'point') {
+  if (hit.type === 'tung') {
+    main = `☯ ${hit.point.zh}（董氏 ${hit.point.code}）`;
+    sub = `${hit.point.zone_zh} ・ ${hit.point.group}`;
+  } else if (hit.type === 'point') {
     const pTw = twDict.points[hit.point.code];
     const mTw = twDict.meridians[hit.point.meridian];
     main = `${pTw?.zh || hit.point.name_zh}（${hit.point.code}）`;
@@ -2282,7 +2688,9 @@ renderer.domElement.addEventListener('pointerup', (e) => {
 
   const hit = pickAtPointer(e.clientX, e.clientY);
   if (!hit) return;
-  if (hit.type === 'point') {
+  if (hit.type === 'tung') {
+    selectTungPoint(hit.point, false);
+  } else if (hit.type === 'point') {
     selectPoint(hit.point, false);
   } else {
     selectAnatomy(hit.layerKey, hit.part, false);
@@ -2321,7 +2729,11 @@ function updateSelectedPin() {
   }
   let pos3 = null;
   let text = '';
-  if (state.selected.type === 'point') {
+  if (state.selected.type === 'tung') {
+    const tp = state.selected.point;
+    pos3 = warpFemaleJS(tp.pos[0], tp.pos[1], tp.pos[2], state.femaleT, false);
+    text = `☯ ${tp.zh} (${tp.code})`;
+  } else if (state.selected.type === 'point') {
     const p = state.selected.point;
     pos3 = warpFemaleJS(p.pos[0], p.pos[1], p.pos[2], state.femaleT, false);
     text = `${twDict.points[p.code]?.zh || p.name_zh} (${p.code})`;
@@ -2484,6 +2896,8 @@ function wireUIEvents() {
     state.showBothSides = e.target.checked;
     updateMeridianVisibility();
     updateAcupointInstances();
+    updateTungInstances();
+    rebuildTungDaomaLines();
     rebuildActiveRulers();
   });
   document.getElementById('chk-female-guides').addEventListener('change', (e) => {
@@ -2493,6 +2907,18 @@ function wireUIEvents() {
   });
   document.getElementById('chk-neuro-mode').addEventListener('change', (e) => {
     setNeuroMode(e.target.checked);
+  });
+  document.getElementById('chk-tung-mode').addEventListener('change', (e) => {
+    setTungMode(e.target.checked);
+  });
+  document.getElementById('chk-tung-only').addEventListener('change', (e) => {
+    state.tungOnly = e.target.checked;
+    state.showPoints = !state.tungOnly;
+    state.showMeridians = !state.tungOnly;
+    document.getElementById('chk-points').checked = state.showPoints;
+    document.getElementById('chk-meridians').checked = state.showMeridians;
+    updateMeridianVisibility();
+    updateAcupointInstances();
   });
   document.getElementById('chk-labels').addEventListener('change', (e) => {
     state.showLabels = e.target.checked;
@@ -2530,6 +2956,7 @@ function wireUIEvents() {
   document.getElementById('btn-clear-selection').addEventListener('click', clearSelection);
   document.getElementById('btn-restore-hidden').addEventListener('click', restoreAllHiddenParts);
   document.getElementById('btn-neuro-toggle').addEventListener('click', () => setNeuroMode(!state.neuroMode));
+  document.getElementById('btn-tung-toggle').addEventListener('click', () => setTungMode(!state.tungMode));
   document.getElementById('btn-peel-cycle').addEventListener('click', () => {
     if (state.muscleDepth[1]) applyMuscleDepthPreset('peel1');
     else if (state.muscleDepth[2]) applyMuscleDepthPreset('deep');
@@ -2594,6 +3021,8 @@ function animate(now) {
       skinMesh.morphTargetInfluences[0] = state.femaleT;
     }
     updateAcupointInstances();
+    updateTungInstances();
+    if (state.tungMode) rebuildTungDaomaLines();
     buildFemaleGuides();
     if (state.activeRulers.size > 0) rebuildActiveRulers();
     state.needsRender = true;
@@ -2642,10 +3071,11 @@ async function init() {
   const loadText = document.getElementById('loading-text');
   try {
     loadText.textContent = '載入繁體中文經絡・穴位與解剖索引…';
-    const [twRes, proxRes, neuroRes, ptsRes, merRes, rulRes] = await Promise.all([
+    const [twRes, proxRes, neuroRes, tungRes, ptsRes, merRes, rulRes] = await Promise.all([
       fetch('./data/tw_dictionary.json').then((r) => r.json()),
       fetch('./data/anatomy_proximity.json').then((r) => r.json()),
       fetch('./data/neuro_evidence.json').then((r) => r.json()),
+      fetch('./data/tung_points.json').then((r) => r.json()),
       fetch('./data/points.json').then((r) => r.json()),
       fetch('./data/meridians.json').then((r) => r.json()),
       fetch('./data/rulers.json').then((r) => r.json()),
@@ -2654,6 +3084,8 @@ async function init() {
     twDict = twRes;
     proxData = proxRes;
     neuroData = neuroRes;
+    tungData = tungRes;
+    for (const tp of tungData.points) tungById.set(tp.id, tp);
     meridiansRaw = merRes;
     rulersRaw = rulRes;
 
@@ -2675,6 +3107,7 @@ async function init() {
     buildAcupoints();
     buildMeridians();
     buildFemaleGuides();
+    buildTungLayer();
 
     // Hide blocking overlay early once skin + points + meridians are visible!
     document.getElementById('loading-overlay').classList.add('hidden');
@@ -2696,6 +3129,11 @@ async function init() {
     const qPeel = params.get('peel');
     if (qPeel) applyMuscleDepthPreset(qPeel);
     if (params.get('neuro') === '1') setNeuroMode(true);
+    if (params.get('tung') === '1') setTungMode(true);
+    const qTung = params.get('tung_point');
+    if (qTung && tungById.has(qTung)) {
+      selectTungPoint(tungById.get(qTung), true);
+    }
     const qPt = params.get('point');
     if (qPt && pointById.has(qPt)) {
       selectPoint(pointById.get(qPt), true);

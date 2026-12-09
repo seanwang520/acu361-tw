@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Acu361 繁體中文 3D 經絡・穴位・肌肉骨骼圖譜</title>
-  <link rel="stylesheet" href="./styles.css?v=4" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
   <script type="importmap">
     {
       "imports": {
@@ -211,6 +211,13 @@
             </div>
             <div class="layer-row">
               <label class="toggle-label">
+                <input type="checkbox" id="chk-tung-mode" />
+                <span class="dot" style="background:#10b981"></span>
+                <span>☯ 董氏奇穴（38 經典名穴＋倒馬針組）</span>
+              </label>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
                 <input type="checkbox" id="chk-labels" checked />
                 <span class="dot" style="background:#34d399"></span>
                 <span>顯示選取目標 3D 浮動標籤</span>
@@ -284,6 +291,19 @@
           <div class="neuro-quick-chips" id="neuro-quick-chips"></div>
         </div>
 
+        <!-- Master Tung Quick Guide Banner -->
+        <div id="tung-banner" class="tung-banner hidden">
+          <div class="tung-banner-top">
+            <span class="badge-tung">☯ 董氏奇穴（菱形綠點）</span>
+            <span>共 38 經典奇穴與 12 組倒馬針連線。點選任一組立即飛至該處：</span>
+          </div>
+          <label class="toggle-label small" style="margin-top:6px;color:#a7f3d0">
+            <input type="checkbox" id="chk-tung-only" />
+            <span>暫時隱藏十四經絡，只看董氏奇穴</span>
+          </label>
+          <div class="tung-quick-chips" id="tung-quick-chips"></div>
+        </div>
+
         <!-- Loading Overlay -->
         <div id="loading-overlay" class="loading-overlay">
           <div class="spinner"></div>
@@ -304,6 +324,7 @@
           <button id="btn-clear-selection" class="pill-btn hidden">✕ 取消選取與隔離</button>
           <button id="btn-restore-hidden" class="pill-btn pill-warn hidden">↺ 恢復已隱藏肌肉 (<span id="hidden-count">0</span>)</button>
           <button id="btn-neuro-toggle" class="pill-btn">🧠 神經實證：關</button>
+          <button id="btn-tung-toggle" class="pill-btn">☯ 董氏奇穴：關</button>
           <button id="btn-peel-cycle" class="pill-btn">🔪 肌肉剝層：3 層全開</button>
           <button id="btn-xray-toggle" class="pill-btn">👁 透視模式</button>
           <button id="btn-muscle-only" class="pill-btn">💪 純肌肉學習</button>
@@ -338,6 +359,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=4"></script>
+  <script type="module" src="./app.js?v=5"></script>
 </body>
 </html>

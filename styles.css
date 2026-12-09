@@ -404,6 +404,97 @@ html, body {
   box-shadow: 0 0 14px rgba(168, 85, 247, 0.45);
 }
 
+.pill-tung-on {
+  background: rgba(5, 150, 105, 0.92) !important;
+  border-color: #34d399 !important;
+  color: #ecfdf5 !important;
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.45);
+}
+
+.badge-tung-search {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+.tung-banner {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: 248px;
+  background: rgba(6, 30, 26, 0.92);
+  border: 1.5px solid rgba(52, 211, 153, 0.6);
+  border-radius: 11px;
+  padding: 9px 11px;
+  backdrop-filter: blur(8px);
+  z-index: 16;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+.tung-banner-top {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  color: #d1fae5;
+  line-height: 1.45;
+}
+.badge-tung {
+  background: #059669;
+  color: #fff;
+  font-weight: 700;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.tung-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 7px;
+}
+.tung-chip {
+  background: rgba(6, 95, 70, 0.45);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.tung-chip:hover {
+  background: #059669;
+  border-color: #6ee7b7;
+  color: #fff;
+}
+.insp-box.tung-box {
+  background: rgba(6, 78, 59, 0.22);
+  border-color: rgba(52, 211, 153, 0.45);
+}
+.insp-box.tung-box h4 { color: #6ee7b7; }
+@media (max-width: 900px) {
+  .tung-banner {
+    top: 6px;
+    left: 6px;
+    right: 6px;
+    width: auto;
+    padding: 6px 9px;
+  }
+  .tung-banner-top {
+    flex-direction: row;
+    align-items: center;
+    font-size: 10.5px;
+  }
+  .tung-quick-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .tung-chip { flex-shrink: 0; }
+}
+
 .insp-box.neuro-box {
   background: rgba(88, 28, 135, 0.18);
   border-color: rgba(192, 132, 252, 0.48);
