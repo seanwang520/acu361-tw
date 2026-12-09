@@ -100,6 +100,8 @@ const state = {
   showMeridians: true,
   showBothSides: true,
   showFemaleGuides: false,
+  neuroMode: false,
+  prevNerveChecked: false,
   showLabels: true,
   visibleMeridians: new Set(),
   activeRulers: new Set(),
@@ -119,6 +121,7 @@ const DEPTH_LABELS = { 1: '第1層・表淺', 2: '第2層・中層', 3: '第3層
 // Loaded Data
 let twDict = null;
 let proxData = null;
+let neuroData = null;
 let allPoints = [];
 let pointById = new Map();
 let pointsByMeridian = new Map();
@@ -142,6 +145,8 @@ let pointHighlightRing = null;
 let meridianGroups = new Map(); // merCode -> THREE.Group
 let rulerGroup = new THREE.Group();
 let femaleGuideGroup = new THREE.Group();
+let neuroGroup = new THREE.Group();
+let activeNeuroPulses = []; // { mesh, curve, offset }
 let skinMesh = null;
 
 // Track all custom shader uniforms that need uFemale updates
@@ -222,6 +227,7 @@ scene.add(rimLight);
 
 scene.add(rulerGroup);
 scene.add(femaleGuideGroup);
+scene.add(neuroGroup);
 
 // Adaptive DPR for locked 60+ FPS during orbit drags
 let dprRestoreTimer = null;
@@ -1153,6 +1159,178 @@ function updateHiddenCountUI() {
   document.getElementById('btn-restore-hidden').classList.toggle('hidden', n === 0);
 }
 
+function clearNeuroOverlay() {
+  neuroGroup.clear();
+  activeNeuroPulses = [];
+  requestRender();
+}
+
+function buildNeuroOverlayForPoint(pt) {
+  clearNeuroOverlay();
+  if (!state.neuroMode || !neuroData || !pt) return;
+
+  const ev = neuroData.evidence[pt.code];
+  const [px, py, pz] = warpFemaleJS(pt.pos[0], pt.pos[1], pt.pos[2], state.femaleT, false);
+  const startVec = new THREE.Vector3(px, py, pz);
+
+  // Small glowing origin ring at the acupoint
+  const originOrb = new THREE.Mesh(
+    new THREE.SphereGeometry(7.5, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xe879f9, transparent: true, opacity: 0.9, depthTest: false })
+  );
+  originOrb.position.copy(startVec);
+  originOrb.renderOrder = 36;
+  neuroGroup.add(originOrb);
+
+  if (!ev) return;
+
+  const spinePos = ev.spine_anchor ? neuroData.spine_segments[ev.spine_anchor] : null;
+  const curves = [];
+
+  if (ev.pathway_type === 'cranial') {
+    // Cranial/scalp acupoints project directly into target brain hubs
+    for (const hubKey of ev.brain_hubs || []) {
+      const hub = neuroData.brain_hubs[hubKey];
+      if (!hub?.pos) continue;
+      const hv = new THREE.Vector3(...hub.pos);
+      const mid = startVec.clone().lerp(hv, 0.5);
+      curves.push({ curve: new THREE.CatmullRomCurve3([startVec, mid, hv]), color: 0xc084fc });
+    }
+  } else if (spinePos) {
+    const spineVec = new THREE.Vector3(...spinePos);
+    // Natural anatomical routing from limb/trunk point into corresponding spinal segment
+    const ptsPath = [startVec];
+    if (Math.abs(px) > 150 && py > 950) {
+      // Upper limb -> route via brachial plexus / shoulder to cervical cord
+      ptsPath.push(new THREE.Vector3(Math.sign(px) * 145, Math.max(py, 1340), 10));
+    } else if (py < 820) {
+      // Lower limb -> route up medial limb / hip into lumbosacral cord
+      ptsPath.push(new THREE.Vector3(px * 0.65, (py + spineVec.y) * 0.5, pz * 0.4));
+    } else {
+      // Trunk -> gentle inward curve to spinal cord
+      ptsPath.push(new THREE.Vector3(px * 0.45, (py + spineVec.y) * 0.5, (pz + spineVec.z) * 0.5));
+    }
+    ptsPath.push(spineVec);
+
+    const periphCurve = new THREE.CatmullRomCurve3(ptsPath);
+    curves.push({ curve: periphCurve, color: 0x38bdf8 });
+
+    // Glowing spinal segment node
+    const spineOrb = new THREE.Mesh(
+      new THREE.SphereGeometry(10, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.88, depthTest: false })
+    );
+    spineOrb.position.copy(spineVec);
+    spineOrb.renderOrder = 36;
+    neuroGroup.add(spineOrb);
+
+    // If supraspinal, ascend along spinal cord -> brainstem vagus -> brain hubs!
+    if (ev.pathway_type === 'supraspinal') {
+      const brainstemPos = neuroData.brain_hubs.brainstem_vagus?.pos;
+      if (brainstemPos) {
+        const bsVec = new THREE.Vector3(...brainstemPos);
+        const midCord = new THREE.Vector3(0, (spineVec.y + bsVec.y) * 0.5, -28);
+        const cordCurve = new THREE.CatmullRomCurve3([spineVec, midCord, bsVec]);
+        curves.push({ curve: cordCurve, color: 0xc084fc });
+
+        for (const hubKey of ev.brain_hubs || []) {
+          if (hubKey === 'brainstem_vagus') continue;
+          const hub = neuroData.brain_hubs[hubKey];
+          if (!hub?.pos) continue;
+          const hv = new THREE.Vector3(...hub.pos);
+          curves.push({ curve: new THREE.LineCurve3(bsVec, hv), color: 0xe879f9 });
+        }
+      }
+    }
+  }
+
+  // Render glowing neural pathway tubes + animated pulse beads
+  for (const item of curves) {
+    const tubeGeo = new THREE.TubeGeometry(item.curve, 36, 2.3, 6, false);
+    const tubeMat = new THREE.MeshBasicMaterial({
+      color: item.color,
+      transparent: true,
+      opacity: 0.82,
+      depthTest: false,
+    });
+    const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
+    tubeMesh.renderOrder = 34;
+    neuroGroup.add(tubeMesh);
+
+    // Add 2 traveling signal pulse spheres per main segment
+    for (let k = 0; k < 2; k++) {
+      const pulse = new THREE.Mesh(
+        new THREE.SphereGeometry(4.8, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthTest: false })
+      );
+      pulse.renderOrder = 38;
+      neuroGroup.add(pulse);
+      activeNeuroPulses.push({ mesh: pulse, curve: item.curve, offset: k * 0.5 });
+    }
+  }
+
+  // Render glowing 3D Brain Hub Orbs inside the cranium!
+  for (const hubKey of ev.brain_hubs || []) {
+    const hub = neuroData.brain_hubs[hubKey];
+    if (!hub) continue;
+    const positions = hubKey === 'insula' && hub.pos_L && hub.pos_R
+      ? [hub.pos_L, hub.pos_R]
+      : hub.pos ? [hub.pos] : [];
+    const col = new THREE.Color(hub.color || '#c084fc');
+    for (const p3 of positions) {
+      const core = new THREE.Mesh(
+        new THREE.SphereGeometry(11, 16, 12),
+        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.92, depthTest: false })
+      );
+      core.position.set(p3[0], p3[1], p3[2]);
+      core.renderOrder = 37;
+      const halo = new THREE.Mesh(
+        new THREE.SphereGeometry(20, 16, 12),
+        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.28, depthTest: false })
+      );
+      halo.position.set(p3[0], p3[1], p3[2]);
+      halo.renderOrder = 35;
+      neuroGroup.add(core, halo);
+    }
+  }
+  requestRender();
+}
+
+function setNeuroMode(enabled) {
+  state.neuroMode = enabled;
+  document.getElementById('chk-neuro-mode').checked = enabled;
+  const pill = document.getElementById('btn-neuro-toggle');
+  if (pill) {
+    pill.textContent = enabled ? '🧠 神經實證：開' : '🧠 神經實證：關';
+    pill.classList.toggle('pill-neuro-on', enabled);
+  }
+
+  if (enabled) {
+    state.prevNerveChecked = document.getElementById('chk-nerve').checked;
+    document.getElementById('chk-nerve').checked = true;
+    loadOptionalLayer('nerve');
+    if (state.skinOpacity > 0.28) {
+      document.getElementById('skin-opacity').value = 18;
+      document.getElementById('skin-opacity').dispatchEvent(new Event('input'));
+    }
+    if (state.selected?.type === 'point') {
+      buildNeuroOverlayForPoint(state.selected.point);
+      renderPointInspector(state.selected.point);
+    }
+  } else {
+    clearNeuroOverlay();
+    if (!state.prevNerveChecked) {
+      document.getElementById('chk-nerve').checked = false;
+      if (layers.nerve) layers.nerve.mesh.visible = false;
+    }
+    if (state.selected?.type === 'point') {
+      renderPointInspector(state.selected.point);
+    }
+  }
+  updatePerfBadge();
+  requestRender();
+}
+
 function selectPoint(pt, fly = true) {
   clearIsolation();
   clearHighlights();
@@ -1193,6 +1371,7 @@ function selectPoint(pt, fly = true) {
   }
 
   updateAcupointInstances();
+  buildNeuroOverlayForPoint(pt);
   renderPointInspector(pt);
   document.getElementById('btn-clear-selection').classList.remove('hidden');
 
@@ -1241,6 +1420,7 @@ function selectAnatomy(layerKey, part, fly = false) {
   }
 
   layers[layerKey].uniforms.uSelectId.value = part.id;
+  clearNeuroOverlay();
   updateAcupointInstances();
   renderAnatomyInspector(layerKey, part);
   document.getElementById('btn-clear-selection').classList.remove('hidden');
@@ -1265,6 +1445,7 @@ function clearSelection() {
   state.selected = null;
   clearIsolation();
   clearHighlights();
+  clearNeuroOverlay();
   updateAcupointInstances();
   document.getElementById('inspector-empty').classList.remove('hidden');
   document.getElementById('inspector-content').classList.add('hidden');
@@ -1347,6 +1528,52 @@ function renderPointInspector(pt) {
     `;
   }
 
+  // Neuroscience Evidence Card (shown when Neuroscience Mode toggle is ON!)
+  if (state.neuroMode && neuroData) {
+    const ev = neuroData.evidence[pt.code];
+    const nearNerves = neuroData.point_nerves[pt.id] || [];
+    if (ev) {
+      const lvlTxt = ev.level === 'strong' ? '頂級期刊／fMRI 整合實證' : '脊髓節段與臨床影像實證';
+      html += `
+        <div class="insp-box neuro-box">
+          <h4><span>🧠 神經科學實證（刺激區域與通路）</span><span class="neuro-level-tag">${lvlTxt}</span></h4>
+          <div class="neuro-pathway-title">⚡ ${ev.pathway_title}</div>
+          <p>${ev.mechanism}</p>
+          <div class="neuro-meta-row">
+            <span class="neuro-seg-pill">脊髓節段：${ev.segment}</span>
+            <span class="neuro-seg-pill">周邊神經：${ev.nerve_zh}</span>
+          </div>
+      `;
+      if (ev.brain_hubs && ev.brain_hubs.length > 0) {
+        html += `<div style="font-size:11px;color:#d8b4fe;margin-top:6px;font-weight:700">🎯 研究顯示主要調節腦區（點擊看大腦位置）：</div><div class="brain-hub-list">`;
+        for (const hk of ev.brain_hubs) {
+          const hb = neuroData.brain_hubs[hk];
+          if (!hb) continue;
+          html += `<button class="brain-hub-btn" data-focus-brain="${hk}" title="${hb.role}"><span class="dot" style="background:${hb.color}"></span>${hb.zh}</button>`;
+        }
+        html += `<button class="brain-hub-btn" id="btn-view-full-pathway" style="border-color:#38bdf8;color:#7dd3fc">🔭 全身通路視角</button>`;
+        html += `</div>`;
+      }
+      if (nearNerves.length > 0) {
+        html += `<div style="font-size:11px;color:#94a3b8;margin-top:8px">🔍 3D 模型最近神經：${nearNerves.map((n) => `${n.zh} (${n.dist_mm}mm)`).join('、')}</div>`;
+      }
+      if (ev.refs && ev.refs.length > 0) {
+        html += `<ul class="neuro-refs">${ev.refs.map((r) => `<li>${r}</li>`).join('')}</ul>`;
+      }
+      html += `</div>`;
+    } else {
+      html += `
+        <div class="insp-box neuro-box">
+          <h4><span>🧠 3D 解剖鄰近神經（神經實證模式）</span><span class="neuro-level-tag">解剖鄰近推論</span></h4>
+          <p>${nearNerves.length > 0
+            ? '3D 神經模型計算出此穴位最鄰近之周邊神經：<b>' + nearNerves.map((n) => `${n.zh}（${n.dist_mm} mm）`).join('、') + '</b>。'
+            : '此穴位位於表淺肌筋膜區。'}</p>
+          <p class="neuro-caveat">註：此穴位目前尚無大型 fMRI 腦區整合分析共識，現代研究認為主要透過局部筋膜機械轉導、腺苷局部止痛與同節段脊髓反射發揮作用。（經典實證大穴可至左側「常用 25 穴」或搜尋 ST36、ST25、LI4、PC6、LR3、GB34、背俞穴查看 3D 腦區與通路）</p>
+        </div>
+      `;
+    }
+  }
+
   // Underlying Muscles (hover to highlight, click to focus!)
   html += `<div class="insp-box"><h4>💪 正下方／鄰近肌肉（滑過即亮、點擊可單獨標註）</h4><div class="struct-list">`;
   if (nearbyMuscles.length === 0) {
@@ -1411,6 +1638,18 @@ function renderPointInspector(pt) {
   });
   box.querySelector('#btn-prev-pt')?.addEventListener('click', () => selectPoint(prevPt, true));
   box.querySelector('#btn-next-pt')?.addEventListener('click', () => selectPoint(nextPt, true));
+  box.querySelector('#btn-view-full-pathway')?.addEventListener('click', () => {
+    animateCamera(CAM_PRESETS.full.pos, CAM_PRESETS.full.tgt);
+  });
+  box.querySelectorAll('[data-focus-brain]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const hb = neuroData?.brain_hubs?.[btn.dataset.focusBrain];
+      if (!hb?.pos) return;
+      const tgt = new THREE.Vector3(...hb.pos);
+      const camPos = new THREE.Vector3(240, hb.pos[1] + 40, 420);
+      animateCamera(camPos, tgt);
+    });
+  });
   box.querySelectorAll('[data-jump-muscle]').forEach((btn) => {
     const mName = decodeURIComponent(btn.dataset.jumpMuscle);
     btn.addEventListener('mouseenter', () => {
@@ -2064,6 +2303,9 @@ function wireUIEvents() {
     femaleGuideGroup.visible = state.showFemaleGuides;
     requestRender();
   });
+  document.getElementById('chk-neuro-mode').addEventListener('change', (e) => {
+    setNeuroMode(e.target.checked);
+  });
   document.getElementById('chk-labels').addEventListener('change', (e) => {
     state.showLabels = e.target.checked;
     updateSelectedPin();
@@ -2099,6 +2341,7 @@ function wireUIEvents() {
   // Bottom Quick Modes
   document.getElementById('btn-clear-selection').addEventListener('click', clearSelection);
   document.getElementById('btn-restore-hidden').addEventListener('click', restoreAllHiddenParts);
+  document.getElementById('btn-neuro-toggle').addEventListener('click', () => setNeuroMode(!state.neuroMode));
   document.getElementById('btn-peel-cycle').addEventListener('click', () => {
     if (state.muscleDepth[1]) applyMuscleDepthPreset('peel1');
     else if (state.muscleDepth[2]) applyMuscleDepthPreset('deep');
@@ -2178,6 +2421,16 @@ function animate(now) {
     state.needsRender = true;
   }
 
+  // Animate neural signal pulses when Neuroscience Mode is active on a point
+  if (state.neuroMode && activeNeuroPulses.length > 0) {
+    const baseT = (now * 0.00038) % 1.0;
+    for (const p of activeNeuroPulses) {
+      const u = (baseT + p.offset) % 1.0;
+      p.curve.getPointAt(u, p.mesh.position);
+    }
+    state.needsRender = true;
+  }
+
   if (controls.update()) {
     state.needsRender = true;
   }
@@ -2200,9 +2453,10 @@ async function init() {
   const loadText = document.getElementById('loading-text');
   try {
     loadText.textContent = '載入繁體中文經絡・穴位與解剖索引…';
-    const [twRes, proxRes, ptsRes, merRes, rulRes] = await Promise.all([
+    const [twRes, proxRes, neuroRes, ptsRes, merRes, rulRes] = await Promise.all([
       fetch('./data/tw_dictionary.json').then((r) => r.json()),
       fetch('./data/anatomy_proximity.json').then((r) => r.json()),
+      fetch('./data/neuro_evidence.json').then((r) => r.json()),
       fetch('./data/points.json').then((r) => r.json()),
       fetch('./data/meridians.json').then((r) => r.json()),
       fetch('./data/rulers.json').then((r) => r.json()),
@@ -2210,6 +2464,7 @@ async function init() {
 
     twDict = twRes;
     proxData = proxRes;
+    neuroData = neuroRes;
     meridiansRaw = merRes;
     rulersRaw = rulRes;
 
@@ -2251,6 +2506,7 @@ async function init() {
     }
     const qPeel = params.get('peel');
     if (qPeel) applyMuscleDepthPreset(qPeel);
+    if (params.get('neuro') === '1') setNeuroMode(true);
     const qPt = params.get('point');
     if (qPt && pointById.has(qPt)) {
       selectPoint(pointById.get(qPt), true);
