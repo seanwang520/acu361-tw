@@ -48,3 +48,14 @@ The note of one ruler (`head_glabella_ant_hairline`) cites the note on Yintang i
 ## Meridian lines
 
 The lines in `data/meridians.json` were computed by the authors on the skin of this body through the points of `data/points.json`. The order in which points are joined follows the body-surface course shown in standard meridian charts and the point order of WHO 2008.
+
+
+## Female reproductive organs (`data/body/female_repro.glb`)
+
+The internal female reproductive organ meshes (uterus, cervix, fallopian tubes, and ovaries) in `data/body/female_repro.glb` are adapted from the **Human Reference Atlas (HRA) 3D Reference Object Library** (HuBMAP Consortium / Cyberinfrastructure for Network Science Center, Indiana University), derived from the National Library of Medicine Visible Human Female dataset, licensed under **CC BY 4.0**:
+
+- `3d-vh-f-uterus.glb` (<https://purl.humanatlas.io/ref-organ/uterus-female>)
+- `3d-vh-f-ovary-l.glb` / `3d-vh-f-ovary-r.glb` (<https://purl.humanatlas.io/ref-organ/ovary-female-left>, <https://purl.humanatlas.io/ref-organ/ovary-female-right>)
+- `3d-vh-f-fallopian-tube-l.glb` / `3d-vh-f-fallopian-tube-r.glb` (<https://purl.humanatlas.io/ref-organ/fallopian-tube-female-left>, <https://purl.humanatlas.io/ref-organ/fallopian-tube-female-right>)
+
+The lower genital tract and external genitalia structures (vagina, female urethra, clitoris, vestibular bulbs, labia minora, and labia majora) were modeled in Acu361 coordinates following Terminologia Anatomica (TA2) pelvic landmarks and are shared under **CC BY-SA 4.0**.

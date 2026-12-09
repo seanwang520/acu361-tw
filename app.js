@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { GLTFLoader } from './vendor/GLTFLoader.js';
 import { mergeGeometries } from './vendor/BufferGeometryUtils.js';
-import { tr, applyStaticI18n, TUNG_CHIPS_EN } from './i18n.js?v=10';
+import { tr, applyStaticI18n, TUNG_CHIPS_EN } from './i18n.js?v=11';
 
 // ============================================================================
 // 1. Unified Anatomical Female Warp (shared identically between JS & GLSL)
@@ -48,17 +48,45 @@ function warpFemaleJS(x, y, z, t, withBreast = false) {
     const scaleX = 1.0 + t * (-0.055 * shoulder - 0.068 * waist + 0.068 * hip);
     nx = x * scaleX;
 
-    // Subtle female anterior bust contour (skin mesh only; ribs/muscles remain true underneath)
-    if (withBreast && z > 45 && y > 1130 && y < 1380 && ax < 185) {
-      const bx = ax - 96.0;
-      const by = y - 1255.0;
-      const r2 = (bx * bx) / (56.0 * 56.0) + (by * by) / (54.0 * 54.0);
-      if (r2 < 3.5) {
-        const frontMask = smoothstep(55, 95, z);
-        const bump = Math.exp(-r2 * 1.15) * frontMask;
-        nz += t * 33.0 * bump;
-        ny -= t * 9.0 * bump;
-        nx += Math.sign(x) * t * 5.0 * bump;
+    // Subtle female anterior bust contour + realistic female mons pubis / pudendal cleft
+    // (skin mesh only; removes male external genitalia protrusion cleanly in female mode)
+    if (withBreast) {
+      if (z > 45 && y > 1130 && y < 1380 && ax < 185) {
+        const bx = ax - 96.0;
+        const by = y - 1255.0;
+        const r2 = (bx * bx) / (56.0 * 56.0) + (by * by) / (54.0 * 54.0);
+        if (r2 < 3.5) {
+          const frontMask = smoothstep(55, 95, z);
+          const bump = Math.exp(-r2 * 1.15) * frontMask;
+          nz += t * 33.0 * bump;
+          ny -= t * 9.0 * bump;
+          nx += Math.sign(x) * t * 5.0 * bump;
+        }
+      }
+      // Sculpt female mons pubis, labia majora cushion & pudendal cleft (retracting 100% of male penis/scrotum)
+      if (ax < 56 && y > 670 && y < 855 && z > -58) {
+        const xMask = 1.0 - smoothstep(38.0, 54.0, ax);
+        const yBotMask = smoothstep(670.0, 682.0, y);
+        const yTopMask = 1.0 - smoothstep(824.0, 852.0, y);
+        const zBackMask = smoothstep(-58.0, -34.0, z);
+        const gMask = xMask * yBotMask * yTopMask * zBackMask;
+        if (gMask > 0.001) {
+          let yRef = y;
+          if (y < 766) {
+            const liftY = 761.0 + Math.max(0, y - 680.0) * 0.05;
+            yRef = y + (liftY - y) * gMask;
+            ny = y + (liftY - y) * gMask * t;
+          }
+          const u = Math.max(0, Math.min(1, (yRef - 761.0) / 87.0));
+          const zCurve = -16.0 + 94.0 * Math.pow(u, 0.75);
+          const cleftY = smoothstep(760, 774, yRef) * (1.0 - smoothstep(812, 832, yRef));
+          const labiaBump = 6.5 * Math.exp(-Math.pow((ax - 16.0) / 9.5, 2)) * cleftY;
+          const cleftDip = -6.0 * Math.exp(-Math.pow(ax / 6.5, 2)) * cleftY;
+          const zTarget = zCurve + labiaBump + cleftDip;
+          if (nz > zTarget) {
+            nz = nz + (zTarget - nz) * gMask * t;
+          }
+        }
       }
     }
   }
@@ -250,11 +278,12 @@ const state = {
 
 const MUSCLE_CORE_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3'];
 const MUSCLE_ALL_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia'];
-const ORGAN_KEYS = ['organ_core', 'organ_extra'];
+const ORGAN_KEYS = ['organ_core', 'organ_extra', 'organ_male_repro', 'organ_female_repro'];
 const LIGAMENT_KEYS = ['ligament_core', 'ligament_capsule'];
 const PICKABLE_KEYS = [
   'muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia',
-  'bone', 'organ_core', 'organ_extra', 'ligament_core', 'ligament_capsule',
+  'bone', 'organ_core', 'organ_extra', 'organ_male_repro', 'organ_female_repro',
+  'ligament_core', 'ligament_capsule',
 ];
 
 // Loaded Data
@@ -865,14 +894,74 @@ const OPTIONAL_COLORS = {
 
 function syncOrganVisibility() {
   const masterOn = document.getElementById('chk-organ').checked;
+  const isFemale = state.gender === 'female';
   if (layers.organ_core) layers.organ_core.mesh.visible = masterOn;
   if (layers.organ_extra) layers.organ_extra.mesh.visible = masterOn && state.showOrganExtra;
+  if (layers.organ_male_repro) layers.organ_male_repro.mesh.visible = masterOn && !isFemale;
+  if (layers.organ_female_repro) {
+    layers.organ_female_repro.mesh.visible = masterOn && isFemale;
+  } else if (masterOn && isFemale) {
+    loadFemaleReproLayer();
+  }
   updatePerfBadge();
   requestRender();
 }
 
+async function loadFemaleReproLayer() {
+  if (layers.organ_female_repro) {
+    syncOrganVisibility();
+    return;
+  }
+  const gltf = await loader.loadAsync('./data/body/female_repro.glb');
+  gltf.scene.updateMatrixWorld(true);
+
+  const geos = [], parts = [], map = new Map();
+  gltf.scene.traverse((c) => {
+    if (!c.isMesh) return;
+    const name = c.userData?.name || c.parent?.userData?.name || c.name || 'FemaleOrgan';
+    const base = stripSide(name);
+    const meta = organData?.organs?.[base] || { zh: base, sys: 'repro_female', sex: 'female' };
+    const sysInfo = organData?.systems?.[meta.sys] || { zh: '女性生殖系統', rgb: [0.88, 0.38, 0.56] };
+    const h = hashString(base);
+    const baseRgb = meta.rgb || sysInfo.rgb;
+    const shade = 0.92 + h * 0.16;
+    const toLin = (v) => {
+      const s = Math.min(1, Math.max(0, v * shade));
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const rgb = [toLin(baseRgb[0]), toLin(baseRgb[1]), toLin(baseRgb[2])];
+    const id = parts.length;
+    geos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+    parts.push({ id, name, base, side: getSideLabel(name), zh: meta.zh, cat: 'organ', sys: meta.sys, sysZh: sysInfo.zh, sex: 'female' });
+    map.set(name, id);
+  });
+
+  if (geos.length) {
+    const merged = mergeGeometries(geos, false);
+    geos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({
+      key: 'organ-female-repro',
+      roughness: 0.36,
+      metalness: 0.04,
+    });
+    const mesh = new THREE.Mesh(merged, mat);
+    scene.add(mesh);
+    const pickMat = createPickingMaterial(3900.0, uniforms.uIsolateId, uniforms.uHiddenTex);
+    const pickMesh = new THREE.Mesh(merged, pickMat);
+    pickingScene.add(pickMesh);
+    layers.organ_female_repro = {
+      mesh, pickMesh, uniforms, hiddenMask,
+      parts, nameToId: map, layerOffset: 3900,
+    };
+  }
+  syncOrganVisibility();
+}
+
 async function loadOrganLayer() {
   if (layers.organ_core) {
+    if (state.gender === 'female' && !layers.organ_female_repro) {
+      await loadFemaleReproLayer();
+    }
     syncOrganVisibility();
     return;
   }
@@ -882,6 +971,7 @@ async function loadOrganLayer() {
 
   const coreGeos = [], coreParts = [], coreMap = new Map();
   const extGeos = [], extParts = [], extMap = new Map();
+  const maleGeos = [], maleParts = [], maleMap = new Map();
 
   gltf.scene.traverse((c) => {
     if (!c.isMesh) return;
@@ -899,7 +989,12 @@ async function loadOrganLayer() {
       Math.min(1, baseRgb[2] * shade),
     ];
 
-    if (meta.extra) {
+    if (meta.sex === 'male') {
+      const id = maleParts.length;
+      maleGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+      maleParts.push({ id, name, base, side: getSideLabel(name), zh: meta.zh, cat: 'organ', sys: meta.sys, sysZh: sysInfo.zh, sex: 'male' });
+      maleMap.set(name, id);
+    } else if (meta.extra) {
       const id = extParts.length;
       extGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
       extParts.push({ id, name, base, side: getSideLabel(name), zh: meta.zh, cat: 'organ', sys: meta.sys, sysZh: sysInfo.zh });
@@ -931,6 +1026,25 @@ async function loadOrganLayer() {
     };
   }
 
+  if (maleGeos.length) {
+    const mergedMale = mergeGeometries(maleGeos, false);
+    maleGeos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({
+      key: 'organ-male-repro',
+      roughness: 0.38,
+      metalness: 0.04,
+    });
+    const mesh = new THREE.Mesh(mergedMale, mat);
+    scene.add(mesh);
+    const pickMat = createPickingMaterial(3800.0, uniforms.uIsolateId, uniforms.uHiddenTex);
+    const pickMesh = new THREE.Mesh(mergedMale, pickMat);
+    pickingScene.add(pickMesh);
+    layers.organ_male_repro = {
+      mesh, pickMesh, uniforms, hiddenMask,
+      parts: maleParts, nameToId: maleMap, layerOffset: 3800,
+    };
+  }
+
   if (extGeos.length) {
     const mergedExt = mergeGeometries(extGeos, false);
     extGeos.forEach((g) => g.dispose());
@@ -951,8 +1065,11 @@ async function loadOrganLayer() {
     };
   }
 
+  if (state.gender === 'female') {
+    await loadFemaleReproLayer();
+  }
   syncOrganVisibility();
-  setLayerStatus('organ', 'status_loaded_organ', coreParts.length, true);
+  setLayerStatus('organ', 'status_loaded_organ', coreParts.length + maleParts.length, true);
 }
 
 function syncLigamentVisibility() {
@@ -1774,6 +1891,14 @@ function pickAnatomyGPU(mx, my, w, h) {
 
   const id = pickPixel[0] + (pickPixel[1] << 8) + (pickPixel[2] << 16);
   if (id === 0) return null;
+  if (id >= 3900 && layers.organ_female_repro) {
+    const part = layers.organ_female_repro.parts[id - 3900];
+    return part ? { type: 'organ', layerKey: 'organ_female_repro', part } : null;
+  }
+  if (id >= 3800 && layers.organ_male_repro) {
+    const part = layers.organ_male_repro.parts[id - 3800];
+    return part ? { type: 'organ', layerKey: 'organ_male_repro', part } : null;
+  }
   if (id >= 3600 && layers.ligament_capsule) {
     const part = layers.ligament_capsule.parts[id - 3600];
     return part ? { type: 'ligament', layerKey: 'ligament_capsule', part } : null;
@@ -2293,8 +2418,10 @@ function selectAnatomy(layerKey, part, fly = false) {
     state.muscleDepth.fascia = true;
     document.getElementById('chk-show-fascia').checked = true;
     syncMuscleVisibility();
-  } else if (layerKey === 'organ_core') {
+  } else if (layerKey === 'organ_core' || layerKey === 'organ_male_repro' || layerKey === 'organ_female_repro') {
     document.getElementById('chk-organ').checked = true;
+    if (layerKey === 'organ_female_repro' && state.gender !== 'female') setGender('female');
+    if (layerKey === 'organ_male_repro' && state.gender !== 'male') setGender('male');
     syncOrganVisibility();
   } else if (layerKey === 'organ_extra') {
     document.getElementById('chk-organ').checked = true;
@@ -3139,12 +3266,20 @@ function setupSearch() {
             badge: t('badge_organ'),
             badgeClass: 'badge-organ',
             action: async () => {
+              if (info.sex === 'female' && state.gender !== 'female') setGender('female');
+              if (info.sex === 'male' && state.gender !== 'male') setGender('male');
               document.getElementById('chk-organ').checked = true;
               await loadOrganLayer();
+              if (info.sex === 'female') await loadFemaleReproLayer();
               document.getElementById('chk-muscle').checked = false;
               syncMuscleVisibility();
-              const match = layers.organ_core?.parts.find((p) => p.base === base);
-              if (match) selectAnatomy('organ_core', match, true);
+              const targetKey = info.sex === 'female'
+                ? 'organ_female_repro'
+                : info.sex === 'male'
+                  ? 'organ_male_repro'
+                  : 'organ_core';
+              const match = layers[targetKey]?.parts.find((p) => p.base === base);
+              if (match) selectAnatomy(targetKey, match, true);
             },
           });
         }
@@ -3404,6 +3539,22 @@ function setGender(gender) {
   state.showFemaleGuides = gender === 'female';
   document.getElementById('chk-female-guides').checked = state.showFemaleGuides;
   femaleGuideGroup.visible = state.showFemaleGuides;
+
+  // Swap sex-specific reproductive organs cleanly whenever Organs layer is active
+  if (document.getElementById('chk-organ')?.checked) {
+    if (gender === 'female' && !layers.organ_female_repro) {
+      loadFemaleReproLayer();
+    } else {
+      syncOrganVisibility();
+    }
+  }
+  // Clear selection if user switched gender away from a sex-specific organ
+  if (
+    (gender === 'female' && state.selected?.layerKey === 'organ_male_repro') ||
+    (gender === 'male' && state.selected?.layerKey === 'organ_female_repro')
+  ) {
+    clearSelection();
+  }
 
   // Refresh inspector if an acupoint is currently selected (shows female notes prominently!)
   if (state.selected?.type === 'point') {
@@ -3835,12 +3986,21 @@ async function init() {
     if (qPeel) applyMuscleDepthPreset(qPeel);
     if (params.get('neuro') === '1') setNeuroMode(true);
     if (params.get('tung') === '1') setTungMode(true);
-    if (params.get('organ') === '1') {
+    if (params.get('organ') === '1' || params.get('organ') === 'pelvis') {
       document.getElementById('chk-organ').checked = true;
       document.getElementById('chk-muscle').checked = false;
       syncMuscleVisibility();
       await loadOrganLayer();
-      animateCamera(CAM_PRESETS.chest.pos, CAM_PRESETS.chest.tgt, 10);
+      if (params.get('organ') === 'pelvis') {
+        if (state.gender === 'female') {
+          await loadFemaleReproLayer();
+          const vag = layers.organ_female_repro?.parts.find((p) => p.base === 'Vagina');
+          if (vag) selectAnatomy('organ_female_repro', vag, false);
+        }
+        animateCamera([240, 825, 360], [0, 825, 5], 10);
+      } else {
+        animateCamera(CAM_PRESETS.chest.pos, CAM_PRESETS.chest.tgt, 10);
+      }
     }
     if (params.get('ligament') === '1' || params.get('ligament') === 'full') {
       document.getElementById('chk-ligament').checked = true;
