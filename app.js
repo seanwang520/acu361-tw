@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { GLTFLoader } from './vendor/GLTFLoader.js';
 import { mergeGeometries } from './vendor/BufferGeometryUtils.js';
-import { tr, applyStaticI18n, TUNG_CHIPS_EN } from './i18n.js?v=9';
+import { tr, applyStaticI18n, TUNG_CHIPS_EN } from './i18n.js?v=10';
 
 // ============================================================================
 // 1. Unified Anatomical Female Warp (shared identically between JS & GLSL)
@@ -980,18 +980,18 @@ async function loadLigamentLayer() {
     const name = c.userData?.name || c.parent?.userData?.name || c.name || 'Ligament';
     const base = stripSide(name);
     const meta = ligamentData?.structures?.[base] || { zh: base, cat: 'ligament', capsule: false };
-    const catInfo = ligamentData?.categories?.[meta.cat] || { rgb: [0.85, 0.78, 0.58] };
+    const catInfo = ligamentData?.categories?.[meta.cat] || { rgb: [0.94, 0.44, 0.08] };
     const h = hashString(base);
     let baseRgb = catInfo.rgb;
     if (base.startsWith('Nucleus pulposus')) {
-      baseRgb = [0.42, 0.86, 0.76];
+      baseRgb = [0.16, 0.88, 0.48];
     }
-    const shade = 0.90 + h * 0.20;
-    const rgb = [
-      Math.min(1, baseRgb[0] * shade),
-      Math.min(1, baseRgb[1] * shade),
-      Math.min(1, baseRgb[2] * shade),
-    ];
+    const shade = 0.86 + h * 0.24;
+    const toLin = (v) => {
+      const s = Math.min(1, Math.max(0, v * shade));
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const rgb = [toLin(baseRgb[0]), toLin(baseRgb[1]), toLin(baseRgb[2])];
 
     if (meta.capsule) {
       const id = capParts.length;
@@ -1011,8 +1011,8 @@ async function loadLigamentLayer() {
     coreGeos.forEach((g) => g.dispose());
     const { mat, uniforms, hiddenMask } = createBatchedMaterial({
       key: 'ligament-core',
-      roughness: 0.44,
-      metalness: 0.04,
+      roughness: 0.36,
+      metalness: 0.05,
     });
     const mesh = new THREE.Mesh(mergedCore, mat);
     scene.add(mesh);
@@ -1030,9 +1030,9 @@ async function loadLigamentLayer() {
     capGeos.forEach((g) => g.dispose());
     const { mat, uniforms, hiddenMask } = createBatchedMaterial({
       key: 'ligament-capsule',
-      roughness: 0.56,
+      roughness: 0.48,
       transparent: true,
-      opacity: 0.46,
+      opacity: 0.44,
     });
     const mesh = new THREE.Mesh(mergedCap, mat);
     scene.add(mesh);
@@ -3842,17 +3842,21 @@ async function init() {
       await loadOrganLayer();
       animateCamera(CAM_PRESETS.chest.pos, CAM_PRESETS.chest.tgt, 10);
     }
-    if (params.get('ligament') === '1') {
+    if (params.get('ligament') === '1' || params.get('ligament') === 'full') {
       document.getElementById('chk-ligament').checked = true;
       document.getElementById('chk-muscle').checked = false;
       syncMuscleVisibility();
       await loadLigamentLayer();
-      const acl = layers.ligament_core?.parts.find((p) => p.name === 'Anterior cruciate ligament.l');
-      if (acl) {
-        selectAnatomy('ligament_core', acl, false);
-        animateCamera([230, 480, 310], [72, 435, -35], 10);
+      if (params.get('ligament') === 'full') {
+        animateCamera([0, 1080, 1750], [0, 1020, 0], 10);
       } else {
-        animateCamera(CAM_PRESETS.leg.pos, CAM_PRESETS.leg.tgt, 10);
+        const acl = layers.ligament_core?.parts.find((p) => p.name === 'Anterior cruciate ligament.l');
+        if (acl) {
+          selectAnatomy('ligament_core', acl, false);
+          animateCamera([230, 480, 310], [72, 435, -35], 10);
+        } else {
+          animateCamera(CAM_PRESETS.leg.pos, CAM_PRESETS.leg.tgt, 10);
+        }
       }
     }
     const qTung = params.get('tung_point');
