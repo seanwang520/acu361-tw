@@ -147,6 +147,7 @@ let rulerGroup = new THREE.Group();
 let femaleGuideGroup = new THREE.Group();
 let neuroGroup = new THREE.Group();
 let activeNeuroPulses = []; // { mesh, curve, offset }
+let activeNeuroPinData = []; // { pos3: [x,y,z], label, color, isSpine, offsetY }
 let skinMesh = null;
 
 // Track all custom shader uniforms that need uFemale updates
@@ -1162,7 +1163,68 @@ function updateHiddenCountUI() {
 function clearNeuroOverlay() {
   neuroGroup.clear();
   activeNeuroPulses = [];
+  activeNeuroPinData = [];
+  const pinsEl = document.getElementById('neuro-pins');
+  if (pinsEl) pinsEl.innerHTML = '';
   requestRender();
+}
+
+function updateNeuroPins() {
+  const pinsEl = document.getElementById('neuro-pins');
+  if (!pinsEl) return;
+  if (!state.neuroMode || !state.showLabels || activeNeuroPinData.length === 0) {
+    pinsEl.innerHTML = '';
+    return;
+  }
+  const w = container.clientWidth;
+  const h = container.clientHeight;
+  if (pinsEl.childElementCount !== activeNeuroPinData.length) {
+    pinsEl.innerHTML = '';
+    for (const item of activeNeuroPinData) {
+      const el = document.createElement('div');
+      el.className = `neuro-pin${item.isSpine ? ' spine-pin' : ''}`;
+      el.innerHTML = `<span class="np-dot" style="background:${item.color}"></span><span>${item.label}</span>`;
+      pinsEl.appendChild(el);
+    }
+  }
+  let brainIdx = 0;
+  let headAnchorY = null;
+  for (let i = 0; i < activeNeuroPinData.length; i++) {
+    const item = activeNeuroPinData[i];
+    const el = pinsEl.children[i];
+    projVec.set(item.pos3[0], item.pos3[1], item.pos3[2]).project(camera);
+    if (projVec.z < -1 || projVec.z > 1) {
+      el.style.display = 'none';
+      continue;
+    }
+    const sx = (projVec.x * 0.5 + 0.5) * w;
+    let sy = (-projVec.y * 0.5 + 0.5) * h;
+    if (!item.isSpine) {
+      if (headAnchorY === null) headAnchorY = Math.max(24, sy - 28);
+      sy = headAnchorY + brainIdx * 26;
+      brainIdx++;
+    }
+    el.style.display = 'flex';
+    el.style.left = `${Math.min(w - 190, Math.max(8, sx + (item.isSpine ? 14 : 26)))}px`;
+    el.style.top = `${Math.min(h - 24, Math.max(18, sy))}px`;
+  }
+}
+
+function frameNeuroPathway(pt) {
+  if (!pt || !neuroData) return;
+  const ev = neuroData.evidence[pt.code];
+  if (!ev) return;
+  if (ev.pathway_type === 'supraspinal') {
+    const midY = Math.max(920, (pt.pos[1] + 1620) * 0.5);
+    animateCamera([520, midY + 80, 2450], [0, midY - 20, 0]);
+  } else if (ev.pathway_type === 'cranial') {
+    animateCamera([260, 1610, 560], [0, 1590, 0]);
+  } else {
+    // Segmental: show torso + spine nicely at 3/4 angle
+    const y = pt.pos[1];
+    const zSign = pt.pos[2] >= 0 ? 1 : -1;
+    animateCamera([520, y + 60, zSign * 980], [0, y, 0]);
+  }
 }
 
 function buildNeuroOverlayForPoint(pt) {
@@ -1173,14 +1235,20 @@ function buildNeuroOverlayForPoint(pt) {
   const [px, py, pz] = warpFemaleJS(pt.pos[0], pt.pos[1], pt.pos[2], state.femaleT, false);
   const startVec = new THREE.Vector3(px, py, pz);
 
-  // Small glowing origin ring at the acupoint
+  // Vivid glowing origin sphere + halo at the acupoint
   const originOrb = new THREE.Mesh(
-    new THREE.SphereGeometry(7.5, 16, 12),
-    new THREE.MeshBasicMaterial({ color: 0xe879f9, transparent: true, opacity: 0.9, depthTest: false })
+    new THREE.SphereGeometry(10, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xe879f9, transparent: true, opacity: 0.95, depthTest: false })
   );
   originOrb.position.copy(startVec);
   originOrb.renderOrder = 36;
-  neuroGroup.add(originOrb);
+  const originHalo = new THREE.Mesh(
+    new THREE.SphereGeometry(19, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xe879f9, transparent: true, opacity: 0.3, depthTest: false })
+  );
+  originHalo.position.copy(startVec);
+  originHalo.renderOrder = 35;
+  neuroGroup.add(originOrb, originHalo);
 
   if (!ev) return;
 
@@ -1188,43 +1256,50 @@ function buildNeuroOverlayForPoint(pt) {
   const curves = [];
 
   if (ev.pathway_type === 'cranial') {
-    // Cranial/scalp acupoints project directly into target brain hubs
     for (const hubKey of ev.brain_hubs || []) {
       const hub = neuroData.brain_hubs[hubKey];
       if (!hub?.pos) continue;
       const hv = new THREE.Vector3(...hub.pos);
       const mid = startVec.clone().lerp(hv, 0.5);
-      curves.push({ curve: new THREE.CatmullRomCurve3([startVec, mid, hv]), color: 0xc084fc });
+      curves.push({ curve: new THREE.CatmullRomCurve3([startVec, mid, hv]), color: 0xd946ef });
     }
   } else if (spinePos) {
     const spineVec = new THREE.Vector3(...spinePos);
-    // Natural anatomical routing from limb/trunk point into corresponding spinal segment
     const ptsPath = [startVec];
     if (Math.abs(px) > 150 && py > 950) {
-      // Upper limb -> route via brachial plexus / shoulder to cervical cord
       ptsPath.push(new THREE.Vector3(Math.sign(px) * 145, Math.max(py, 1340), 10));
     } else if (py < 820) {
-      // Lower limb -> route up medial limb / hip into lumbosacral cord
       ptsPath.push(new THREE.Vector3(px * 0.65, (py + spineVec.y) * 0.5, pz * 0.4));
     } else {
-      // Trunk -> gentle inward curve to spinal cord
       ptsPath.push(new THREE.Vector3(px * 0.45, (py + spineVec.y) * 0.5, (pz + spineVec.z) * 0.5));
     }
     ptsPath.push(spineVec);
 
     const periphCurve = new THREE.CatmullRomCurve3(ptsPath);
-    curves.push({ curve: periphCurve, color: 0x38bdf8 });
+    curves.push({ curve: periphCurve, color: 0x22d3ee });
 
-    // Glowing spinal segment node
+    // Glowing spinal segment node + floating 3D label!
     const spineOrb = new THREE.Mesh(
-      new THREE.SphereGeometry(10, 16, 12),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.88, depthTest: false })
+      new THREE.SphereGeometry(13, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.95, depthTest: false })
     );
     spineOrb.position.copy(spineVec);
     spineOrb.renderOrder = 36;
-    neuroGroup.add(spineOrb);
+    const spineHalo = new THREE.Mesh(
+      new THREE.SphereGeometry(24, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.3, depthTest: false })
+    );
+    spineHalo.position.copy(spineVec);
+    spineHalo.renderOrder = 35;
+    neuroGroup.add(spineOrb, spineHalo);
+    activeNeuroPinData.push({
+      pos3: [spineVec.x, spineVec.y, spineVec.z],
+      label: `⚡ 脊髓節段 ${ev.segment}`,
+      color: '#38bdf8',
+      isSpine: true,
+      offsetY: 0,
+    });
 
-    // If supraspinal, ascend along spinal cord -> brainstem vagus -> brain hubs!
     if (ev.pathway_type === 'supraspinal') {
       const brainstemPos = neuroData.brain_hubs.brainstem_vagus?.pos;
       if (brainstemPos) {
@@ -1244,55 +1319,67 @@ function buildNeuroOverlayForPoint(pt) {
     }
   }
 
-  // Render glowing neural pathway tubes + animated pulse beads
+  // Thick, unmistakable glowing neural pathway tubes + animated pulse spheres
   for (const item of curves) {
-    const tubeGeo = new THREE.TubeGeometry(item.curve, 36, 2.3, 6, false);
+    const tubeGeo = new THREE.TubeGeometry(item.curve, 40, 4.2, 8, false);
     const tubeMat = new THREE.MeshBasicMaterial({
       color: item.color,
       transparent: true,
-      opacity: 0.82,
+      opacity: 0.92,
       depthTest: false,
     });
     const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
     tubeMesh.renderOrder = 34;
     neuroGroup.add(tubeMesh);
 
-    // Add 2 traveling signal pulse spheres per main segment
-    for (let k = 0; k < 2; k++) {
+    for (let k = 0; k < 3; k++) {
       const pulse = new THREE.Mesh(
-        new THREE.SphereGeometry(4.8, 10, 8),
-        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95, depthTest: false })
+        new THREE.SphereGeometry(8.0, 12, 10),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.98, depthTest: false })
       );
       pulse.renderOrder = 38;
       neuroGroup.add(pulse);
-      activeNeuroPulses.push({ mesh: pulse, curve: item.curve, offset: k * 0.5 });
+      activeNeuroPulses.push({ mesh: pulse, curve: item.curve, offset: k / 3 });
     }
   }
 
-  // Render glowing 3D Brain Hub Orbs inside the cranium!
-  for (const hubKey of ev.brain_hubs || []) {
+  // Render glowing 3D Brain Hub Orbs + staggered crisp floating labels!
+  const hubs = ev.brain_hubs || [];
+  hubs.forEach((hubKey, idx) => {
     const hub = neuroData.brain_hubs[hubKey];
-    if (!hub) continue;
+    if (!hub) return;
     const positions = hubKey === 'insula' && hub.pos_L && hub.pos_R
       ? [hub.pos_L, hub.pos_R]
       : hub.pos ? [hub.pos] : [];
     const col = new THREE.Color(hub.color || '#c084fc');
     for (const p3 of positions) {
       const core = new THREE.Mesh(
-        new THREE.SphereGeometry(11, 16, 12),
-        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.92, depthTest: false })
+        new THREE.SphereGeometry(13, 16, 12),
+        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.95, depthTest: false })
       );
       core.position.set(p3[0], p3[1], p3[2]);
       core.renderOrder = 37;
       const halo = new THREE.Mesh(
-        new THREE.SphereGeometry(20, 16, 12),
-        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.28, depthTest: false })
+        new THREE.SphereGeometry(25, 16, 12),
+        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.34, depthTest: false })
       );
       halo.position.set(p3[0], p3[1], p3[2]);
       halo.renderOrder = 35;
       neuroGroup.add(core, halo);
     }
-  }
+    if (hub.pos) {
+      // Stagger vertical offset slightly so multiple cranial labels never collide
+      const offsetY = (idx - (hubs.length - 1) / 2) * 24;
+      activeNeuroPinData.push({
+        pos3: hub.pos,
+        label: `🧠 ${hub.zh}`,
+        color: hub.color || '#c084fc',
+        isSpine: false,
+        offsetY,
+      });
+    }
+  });
+  updateNeuroPins();
   requestRender();
 }
 
@@ -1306,22 +1393,42 @@ function setNeuroMode(enabled) {
   }
 
   if (enabled) {
-    state.prevNerveChecked = document.getElementById('chk-nerve').checked;
+    // Save user's current layer visibility so turning OFF restores everything cleanly
+    state.preNeuroSnapshot = {
+      nerve: document.getElementById('chk-nerve').checked,
+      muscle: document.getElementById('chk-muscle').checked,
+      meridians: state.showMeridians,
+      skinOpacity: Math.round(state.skinOpacity * 100),
+    };
+    // Switch into high-contrast Neuro X-Ray view (bones + golden nerves + ghost skin!)
     document.getElementById('chk-nerve').checked = true;
     loadOptionalLayer('nerve');
-    if (state.skinOpacity > 0.28) {
-      document.getElementById('skin-opacity').value = 18;
-      document.getElementById('skin-opacity').dispatchEvent(new Event('input'));
-    }
+    document.getElementById('chk-muscle').checked = false;
+    syncMuscleVisibility();
+    state.showMeridians = false;
+    document.getElementById('chk-meridians').checked = false;
+    updateMeridianVisibility();
+    document.getElementById('skin-opacity').value = 14;
+    document.getElementById('skin-opacity').dispatchEvent(new Event('input'));
+
     if (state.selected?.type === 'point') {
       buildNeuroOverlayForPoint(state.selected.point);
       renderPointInspector(state.selected.point);
+      frameNeuroPathway(state.selected.point);
     }
   } else {
     clearNeuroOverlay();
-    if (!state.prevNerveChecked) {
-      document.getElementById('chk-nerve').checked = false;
-      if (layers.nerve) layers.nerve.mesh.visible = false;
+    const snap = state.preNeuroSnapshot;
+    if (snap) {
+      document.getElementById('chk-nerve').checked = snap.nerve;
+      if (layers.nerve) layers.nerve.mesh.visible = snap.nerve;
+      document.getElementById('chk-muscle').checked = snap.muscle;
+      syncMuscleVisibility();
+      state.showMeridians = snap.meridians;
+      document.getElementById('chk-meridians').checked = snap.meridians;
+      updateMeridianVisibility();
+      document.getElementById('skin-opacity').value = snap.skinOpacity;
+      document.getElementById('skin-opacity').dispatchEvent(new Event('input'));
     }
     if (state.selected?.type === 'point') {
       renderPointInspector(state.selected.point);
@@ -1376,14 +1483,18 @@ function selectPoint(pt, fly = true) {
   document.getElementById('btn-clear-selection').classList.remove('hidden');
 
   if (fly) {
-    const [wx, wy, wz] = warpFemaleJS(pt.pos[0], pt.pos[1], pt.pos[2], state.femaleT, false);
-    const target = new THREE.Vector3(wx, wy, wz);
-    // Compute natural outward viewing direction from body axis
-    const out = new THREE.Vector3(wx * 0.9, 0, wz);
-    if (out.lengthSq() < 100) out.set(0, 0, wz >= -15 ? 1 : -1);
-    out.normalize();
-    const camPos = target.clone().add(out.multiplyScalar(480)).add(new THREE.Vector3(0, 65, 0));
-    animateCamera(camPos, target);
+    if (state.neuroMode && neuroData?.evidence?.[pt.code]) {
+      frameNeuroPathway(pt);
+    } else {
+      const [wx, wy, wz] = warpFemaleJS(pt.pos[0], pt.pos[1], pt.pos[2], state.femaleT, false);
+      const target = new THREE.Vector3(wx, wy, wz);
+      // Compute natural outward viewing direction from body axis
+      const out = new THREE.Vector3(wx * 0.9, 0, wz);
+      if (out.lengthSq() < 100) out.set(0, 0, wz >= -15 ? 1 : -1);
+      out.normalize();
+      const camPos = target.clone().add(out.multiplyScalar(480)).add(new THREE.Vector3(0, 65, 0));
+      animateCamera(camPos, target);
+    }
   }
   requestRender();
 }
@@ -2439,6 +2550,7 @@ function animate(now) {
     state.needsRender = false;
     renderer.render(scene, camera);
     updateSelectedPin();
+    updateNeuroPins();
     if (renderer.info.render.calls !== lastRenderCalls) {
       lastRenderCalls = renderer.info.render.calls;
       updatePerfBadge();

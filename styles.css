@@ -796,6 +796,40 @@ html, body {
   border-top: 6px solid var(--accent-warm);
 }
 
+.neuro-pins {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 24;
+}
+.neuro-pin {
+  position: absolute;
+  transform: translate(12px, -50%);
+  background: rgba(15, 23, 42, 0.92);
+  border: 1.5px solid #c084fc;
+  color: #f3e8ff;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.65);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.neuro-pin.spine-pin {
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.neuro-pin .np-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
 .bottom-bar {
   position: absolute;
   bottom: 14px;
