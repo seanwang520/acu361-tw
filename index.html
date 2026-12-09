@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Acu361 繁體中文 3D 經絡・穴位・肌肉骨骼圖譜</title>
-  <link rel="stylesheet" href="./styles.css?v=3" />
+  <link rel="stylesheet" href="./styles.css?v=4" />
   <script type="importmap">
     {
       "imports": {
@@ -70,7 +70,7 @@
         <div class="panel-tabs">
           <button class="tab-btn active" data-tab="layers">圖層與肌肉</button>
           <button class="tab-btn" data-tab="meridians">14 經絡</button>
-          <button class="tab-btn" data-tab="beginner">常用 25 穴</button>
+          <button class="tab-btn" data-tab="beginner">實證／常用穴</button>
           <button class="tab-btn" data-tab="rulers">骨度分寸</button>
         </div>
 
@@ -239,9 +239,13 @@
           <div id="meridian-list" class="meridian-list"></div>
         </div>
 
-        <!-- Tab 3: Beginner 25 Points -->
+        <!-- Tab 3: Beginner & Neuroscience Evidence Points -->
         <div class="tab-content" id="tab-beginner">
-          <p class="panel-intro">精選新手最常用 25 個保健穴道，點選後立即飛至該處並顯示白話摸骨取穴教學與下方肌肉標註：</p>
+          <div class="meridian-actions">
+            <button id="btn-beg-all" class="small-btn active-filter">全部精選</button>
+            <button id="btn-beg-neuro" class="small-btn">🧠 僅看神經實證 (27穴)</button>
+          </div>
+          <p class="panel-intro">標示 <b>🧠 實證</b> 的穴位具有現代神經科學／fMRI 腦區或脊髓節段研究資料，搭配「神經實證：開」點選即可看到 3D 傳導通路：</p>
           <div id="beginner-list" class="beginner-list"></div>
         </div>
 
@@ -269,6 +273,15 @@
         <div id="female-banner" class="female-banner hidden">
           <span class="badge-pink">♀ 女性模式</span>
           <span>已啟用女性體型輪廓與胸部定位基準線：女性胸部取穴請勿直接以乳頭定位，改以<b>粉紅虛線（鎖骨中線＝旁開 4 寸）</b>與<b>青色水平線（第 4、5 肋間隙）</b>對照骨骼。</span>
+        </div>
+
+        <!-- Neuroscience Mode Hint & Quick Picker Banner -->
+        <div id="neuro-banner" class="neuro-banner hidden">
+          <div class="neuro-banner-top">
+            <span class="badge-neuro">🧠 神經實證模式</span>
+            <span>模型上已放大點亮 <b>27 個有論文實證的穴位</b>（<b style="color:#e879f9">● 紫＝頂級期刊／fMRI 整合</b>、<b style="color:#38bdf8">● 藍＝脊髓節段／臨床影像</b>），可直接點大圓點或下方快速試看：</span>
+          </div>
+          <div class="neuro-quick-chips" id="neuro-quick-chips"></div>
         </div>
 
         <!-- Loading Overlay -->
@@ -325,6 +338,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=3"></script>
+  <script type="module" src="./app.js?v=4"></script>
 </body>
 </html>

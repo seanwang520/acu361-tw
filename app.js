@@ -807,7 +807,16 @@ function updateAcupointInstances() {
     const isSel = p.id === selId;
     const isHov = p.id === hovId;
     const isFemChest = state.gender === 'female' && twDict.points[p.code]?.female_chest;
-    const scale = isSel ? 1.85 : isHov ? 1.55 : p.extra ? 1.35 : 1.0;
+    const neuroEv = state.neuroMode && neuroData?.evidence?.[p.code];
+
+    let scale = 1.0;
+    if (isSel) scale = 2.0;
+    else if (isHov) scale = 1.65;
+    else if (state.neuroMode) {
+      scale = neuroEv ? (neuroEv.level === 'strong' ? 1.75 : 1.48) : 0.52;
+    } else if (p.extra) {
+      scale = 1.35;
+    }
     dummyObj.scale.setScalar(scale);
     dummyObj.updateMatrix();
     pointInstanced.setMatrixAt(i, dummyObj.matrix);
@@ -817,6 +826,12 @@ function updateAcupointInstances() {
       selPos = [wx, wy, wz];
     } else if (isHov) {
       tmpColor.setHex(0xffffff);
+    } else if (state.neuroMode) {
+      if (neuroEv) {
+        tmpColor.setHex(neuroEv.level === 'strong' ? 0xe879f9 : 0x38bdf8);
+      } else {
+        tmpColor.setHex(0x334155);
+      }
     } else if (isFemChest) {
       tmpColor.setHex(0xf472b6);
     } else if (p.extra) {
@@ -1391,6 +1406,7 @@ function setNeuroMode(enabled) {
     pill.textContent = enabled ? '🧠 神經實證：開' : '🧠 神經實證：關';
     pill.classList.toggle('pill-neuro-on', enabled);
   }
+  document.getElementById('neuro-banner')?.classList.toggle('hidden', !enabled);
 
   if (enabled) {
     // Save user's current layer visibility so turning OFF restores everything cleanly
@@ -1416,6 +1432,7 @@ function setNeuroMode(enabled) {
       renderPointInspector(state.selected.point);
       frameNeuroPathway(state.selected.point);
     }
+    updateAcupointInstances();
   } else {
     clearNeuroOverlay();
     const snap = state.preNeuroSnapshot;
@@ -1433,6 +1450,7 @@ function setNeuroMode(enabled) {
     if (state.selected?.type === 'point') {
       renderPointInspector(state.selected.point);
     }
+    updateAcupointInstances();
   }
   updatePerfBadge();
   requestRender();
@@ -1954,26 +1972,40 @@ function buildLeftPanels() {
     }
   }
 
-  // Beginner 25 acupoints
-  const begList = document.getElementById('beginner-list');
-  begList.innerHTML = '';
-  for (const [code, info] of Object.entries(twDict.points)) {
-    if (!info.tip) continue;
-    const btn = document.createElement('button');
-    btn.className = 'beg-btn';
-    btn.innerHTML = `
-      <div class="beg-top">
-        <span class="beg-name">${info.zh}</span>
-        <span class="beg-code">${code}</span>
-      </div>
-      <div class="beg-tag">${info.tag || ''}</div>
-    `;
-    btn.addEventListener('click', () => {
-      const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);
-      if (pt) selectPoint(pt, true);
+  // Beginner & Neuroscience Evidence list + Neuro Quick Banner Chips
+  renderBeginnerList(false);
+
+  const quickChipsEl = document.getElementById('neuro-quick-chips');
+  if (quickChipsEl && neuroData) {
+    const featured = ['ST36', 'ST25', 'LI4', 'PC6', 'LR3', 'SP6', 'GB34', 'BL15', 'BL23', 'GV20'];
+    quickChipsEl.innerHTML = '';
+    for (const code of featured) {
+      const pInfo = twDict.points[code];
+      const ev = neuroData.evidence[code];
+      if (!pInfo || !ev) continue;
+      const chip = document.createElement('button');
+      chip.className = 'neuro-chip';
+      chip.textContent = `${ev.level === 'strong' ? '🟣' : '🔵'} ${pInfo.zh} ${code}`;
+      chip.addEventListener('click', () => {
+        const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);
+        if (pt) selectPoint(pt, true);
+      });
+      quickChipsEl.appendChild(chip);
+    }
+    const allChip = document.createElement('button');
+    allChip.className = 'neuro-chip list-chip';
+    allChip.textContent = '📋 全部 27 實證穴清單';
+    allChip.addEventListener('click', () => {
+      document.querySelector('[data-tab="beginner"]')?.click();
+      renderBeginnerList(true);
+      if (isMobileViewport()) openMobileDrawer();
+      else document.getElementById('left-panel')?.classList.remove('collapsed');
     });
-    begList.appendChild(btn);
+    quickChipsEl.appendChild(allChip);
   }
+
+  document.getElementById('btn-beg-all')?.addEventListener('click', () => renderBeginnerList(false));
+  document.getElementById('btn-beg-neuro')?.addEventListener('click', () => renderBeginnerList(true));
 
   // 27 B-cun Rulers
   const rulerList = document.getElementById('ruler-list');
@@ -2007,6 +2039,50 @@ function buildLeftPanels() {
       });
       rulerList.appendChild(div);
     }
+  }
+}
+
+function renderBeginnerList(onlyNeuro = false) {
+  document.getElementById('btn-beg-all')?.classList.toggle('active-filter', !onlyNeuro);
+  document.getElementById('btn-beg-neuro')?.classList.toggle('active-filter', onlyNeuro);
+  const begList = document.getElementById('beginner-list');
+  if (!begList) return;
+  begList.innerHTML = '';
+
+  const entries = Object.entries(twDict.points).filter(([code, info]) => {
+    const hasEv = Boolean(neuroData?.evidence?.[code]);
+    if (onlyNeuro) return hasEv;
+    return Boolean(info.tip) || hasEv;
+  });
+  // Sort strong evidence first when viewing onlyNeuro
+  if (onlyNeuro) {
+    entries.sort((a, b) => {
+      const la = neuroData.evidence[a[0]]?.level === 'strong' ? 0 : 1;
+      const lb = neuroData.evidence[b[0]]?.level === 'strong' ? 0 : 1;
+      return la - lb;
+    });
+  }
+
+  for (const [code, info] of entries) {
+    const ev = neuroData?.evidence?.[code];
+    const btn = document.createElement('button');
+    btn.className = 'beg-btn';
+    const neuroBadge = ev
+      ? `<span class="beg-neuro-tag ${ev.level}">${ev.level === 'strong' ? '🟣 頂級實證' : '🔵 節段／影像實證'}</span>`
+      : '';
+    btn.innerHTML = `
+      <div class="beg-top">
+        <span class="beg-name">${info.zh}</span>
+        <span class="beg-code">${code}</span>
+      </div>
+      <div class="beg-tag">${info.tag || (ev ? ev.segment : '')}</div>
+      ${neuroBadge}
+    `;
+    btn.addEventListener('click', () => {
+      const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);
+      if (pt) selectPoint(pt, true);
+    });
+    begList.appendChild(btn);
   }
 }
 
@@ -2065,11 +2141,12 @@ function setupSearch() {
         info.pinyin.toLowerCase().includes(q)
       ) {
         const m = twDict.meridians[info.meridian];
+        const hasEv = Boolean(neuroData?.evidence?.[code]);
         hits.push({
           type: 'point',
-          title: `${info.zh}（${code}）`,
-          sub: `${m?.zh || info.meridian} ・ ${info.pinyin}`,
-          badge: '穴位',
+          title: `${info.zh}（${code}）${hasEv ? ' 🧠' : ''}`,
+          sub: `${m?.zh || info.meridian} ・ ${info.pinyin}${hasEv ? ' ・ 有神經科學實證' : ''}`,
+          badge: hasEv ? '🧠 實證穴' : '穴位',
           badgeClass: 'badge-point',
           action: () => {
             const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);

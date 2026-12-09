@@ -573,6 +573,106 @@ html, body {
   cursor: pointer;
 }
 .small-btn:hover { background: var(--bg-hover); border-color: var(--accent); }
+.small-btn.active-filter {
+  background: #7e22ce;
+  border-color: #c084fc;
+  color: #fff;
+  font-weight: 700;
+}
+
+.beg-neuro-tag {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-top: 4px;
+}
+.beg-neuro-tag.strong { background: rgba(232, 121, 249, 0.2); color: #f0abfc; }
+.beg-neuro-tag.moderate { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+
+.neuro-banner {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: 245px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1.5px solid rgba(192, 132, 252, 0.65);
+  border-radius: 11px;
+  padding: 9px 11px;
+  backdrop-filter: blur(8px);
+  z-index: 16;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+.neuro-banner-top {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  color: #f3e8ff;
+  line-height: 1.45;
+}
+.badge-neuro {
+  background: #7e22ce;
+  color: #fff;
+  font-weight: 700;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.neuro-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 7px;
+}
+.neuro-chip {
+  background: rgba(88, 28, 135, 0.35);
+  border: 1px solid rgba(192, 132, 252, 0.45);
+  color: #f5d0fe;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.neuro-chip:hover {
+  background: #9333ea;
+  border-color: #f0abfc;
+  color: #fff;
+}
+.neuro-chip.list-chip {
+  width: 100%;
+  text-align: center;
+  margin-top: 2px;
+  background: rgba(14, 116, 144, 0.35);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #bae6fd;
+}
+@media (max-width: 900px) {
+  .neuro-banner {
+    top: 6px;
+    left: 6px;
+    right: 6px;
+    width: auto;
+    padding: 6px 9px;
+  }
+  .neuro-banner-top {
+    flex-direction: row;
+    align-items: center;
+    font-size: 10.5px;
+  }
+  .neuro-quick-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .neuro-chip { flex-shrink: 0; }
+  .neuro-chip.list-chip { width: auto; margin-top: 0; }
+}
 
 .mer-group-title {
   font-size: 11px;
