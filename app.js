@@ -6,35 +6,63 @@ import { mergeGeometries } from './vendor/BufferGeometryUtils.js';
 // ============================================================================
 // 1. Unified Anatomical Female Warp (shared identically between JS & GLSL)
 // ============================================================================
-function warpFemaleJS(x, y, z, t, withBreast = false) {
-  if (t <= 0.0001) return [x, y, z];
+function armWeightJS(x, y) {
   const ax = Math.abs(x);
-  // Narrow shoulders gently (-5.5% around y=1365)
-  const shoulder = Math.exp(-Math.pow((y - 1365) / 95, 2));
-  // Taper waist on torso only (avoid pinching arms hanging at |x| > 165)
-  const torsoMask = 1.0 - smoothstep(140, 185, ax);
-  const waist = Math.exp(-Math.pow((y - 1075) / 78, 2)) * torsoMask;
-  // Widen hips/pelvis (+6.8% around y=870)
-  const hip = Math.exp(-Math.pow((y - 870) / 92, 2));
+  const yMask = smoothstep(640, 680, y) * (1.0 - smoothstep(1425, 1475, y));
+  if (yMask <= 0.001) return 0.0;
+  const shoulderBlend = smoothstep(1230, 1360, y);
+  const xLow = 194.0 + (166.0 - 194.0) * smoothstep(820, 1180, y);
+  const xStart = xLow - 8.0 + (148.0 - (xLow - 8.0)) * shoulderBlend;
+  const xEnd = xLow + 8.0 + (205.0 - (xLow + 8.0)) * shoulderBlend;
+  return yMask * smoothstep(xStart, xEnd, ax);
+}
 
-  const scaleX = 1.0 + t * (-0.055 * shoulder - 0.068 * waist + 0.068 * hip);
-  let nx = x * scaleX;
-  let ny = y;
-  let nz = z;
+function applyArmAbductJS(x, y, z, armRad) {
+  if (!armRad || armRad <= 0.0001) return [x, y, z];
+  const w = armWeightJS(x, y);
+  if (w <= 0.0001) return [x, y, z];
+  const sgn = x >= 0 ? 1.0 : -1.0;
+  const px = sgn * 176.0;
+  const py = 1378.0;
+  const ang = sgn * armRad * w;
+  const c = Math.cos(ang);
+  const s = Math.sin(ang);
+  const dx = x - px;
+  const dy = y - py;
+  return [px + dx * c - dy * s, py + dx * s + dy * c, z];
+}
 
-  // Subtle female anterior bust contour (skin mesh only; ribs/muscles remain true underneath)
-  if (withBreast && z > 45 && y > 1130 && y < 1380 && ax < 185) {
-    const bx = ax - 96.0;
-    const by = y - 1255.0;
-    const r2 = (bx * bx) / (56.0 * 56.0) + (by * by) / (54.0 * 54.0);
-    if (r2 < 3.5) {
-      const frontMask = smoothstep(55, 95, z);
-      const bump = Math.exp(-r2 * 1.15) * frontMask;
-      // Gentle anatomical teardrop drape
-      nz += t * 33.0 * bump;
-      ny -= t * 9.0 * bump;
-      nx += Math.sign(x) * t * 5.0 * bump;
+function warpFemaleJS(x, y, z, t, withBreast = false) {
+  let nx = x, ny = y, nz = z;
+  if (t > 0.0001) {
+    const ax = Math.abs(x);
+    // Narrow shoulders gently (-5.5% around y=1365)
+    const shoulder = Math.exp(-Math.pow((y - 1365) / 95, 2));
+    // Taper waist on torso only (avoid pinching arms hanging at |x| > 165)
+    const torsoMask = 1.0 - smoothstep(140, 185, ax);
+    const waist = Math.exp(-Math.pow((y - 1075) / 78, 2)) * torsoMask;
+    // Widen hips/pelvis (+6.8% around y=870)
+    const hip = Math.exp(-Math.pow((y - 870) / 92, 2));
+
+    const scaleX = 1.0 + t * (-0.055 * shoulder - 0.068 * waist + 0.068 * hip);
+    nx = x * scaleX;
+
+    // Subtle female anterior bust contour (skin mesh only; ribs/muscles remain true underneath)
+    if (withBreast && z > 45 && y > 1130 && y < 1380 && ax < 185) {
+      const bx = ax - 96.0;
+      const by = y - 1255.0;
+      const r2 = (bx * bx) / (56.0 * 56.0) + (by * by) / (54.0 * 54.0);
+      if (r2 < 3.5) {
+        const frontMask = smoothstep(55, 95, z);
+        const bump = Math.exp(-r2 * 1.15) * frontMask;
+        nz += t * 33.0 * bump;
+        ny -= t * 9.0 * bump;
+        nx += Math.sign(x) * t * 5.0 * bump;
+      }
     }
+  }
+  if (!withBreast) {
+    return applyArmAbductJS(nx, ny, nz, state.armRad);
   }
   return [nx, ny, nz];
 }
@@ -45,18 +73,56 @@ function smoothstep(edge0, edge1, x) {
 }
 
 const WARP_FEMALE_GLSL = `
-vec3 applyFemaleWarp(vec3 p, float fT) {
-  if (fT <= 0.0001) return p;
+float calcArmWeight(vec3 p) {
   float ax = abs(p.x);
-  float dS = (p.y - 1365.0) / 95.0;
-  float shoulder = exp(-dS * dS);
-  float torsoMask = 1.0 - smoothstep(140.0, 185.0, ax);
-  float dW = (p.y - 1075.0) / 78.0;
-  float waist = exp(-dW * dW) * torsoMask;
-  float dH = (p.y - 870.0) / 92.0;
-  float hip = exp(-dH * dH);
-  float scaleX = 1.0 + fT * (-0.055 * shoulder - 0.068 * waist + 0.068 * hip);
-  return vec3(p.x * scaleX, p.y, p.z);
+  float yMask = smoothstep(640.0, 680.0, p.y) * (1.0 - smoothstep(1425.0, 1475.0, p.y));
+  if (yMask <= 0.001) return 0.0;
+  float shoulderBlend = smoothstep(1230.0, 1360.0, p.y);
+  float xLow = mix(194.0, 166.0, smoothstep(820.0, 1180.0, p.y));
+  float xStart = mix(xLow - 8.0, 148.0, shoulderBlend);
+  float xEnd   = mix(xLow + 8.0, 205.0, shoulderBlend);
+  return yMask * smoothstep(xStart, xEnd, ax);
+}
+
+vec3 applyArmAbduct(vec3 p, float armRad) {
+  if (armRad <= 0.0001) return p;
+  float w = calcArmWeight(p);
+  if (w <= 0.0001) return p;
+  float sgn = p.x >= 0.0 ? 1.0 : -1.0;
+  vec2 pivot = vec2(sgn * 176.0, 1378.0);
+  float ang = sgn * armRad * w;
+  float c = cos(ang);
+  float s = sin(ang);
+  vec2 d = p.xy - pivot;
+  return vec3(pivot.x + d.x * c - d.y * s, pivot.y + d.x * s + d.y * c, p.z);
+}
+
+vec3 applyArmAbductNormal(vec3 n, vec3 p, float armRad) {
+  if (armRad <= 0.0001) return n;
+  float w = calcArmWeight(p);
+  if (w <= 0.0001) return n;
+  float sgn = p.x >= 0.0 ? 1.0 : -1.0;
+  float ang = sgn * armRad * w;
+  float c = cos(ang);
+  float s = sin(ang);
+  return normalize(vec3(n.x * c - n.y * s, n.x * s + n.y * c, n.z));
+}
+
+vec3 applyFemaleWarp(vec3 p, float fT, float armRad) {
+  vec3 q = p;
+  if (fT > 0.0001) {
+    float ax = abs(p.x);
+    float dS = (p.y - 1365.0) / 95.0;
+    float shoulder = exp(-dS * dS);
+    float torsoMask = 1.0 - smoothstep(140.0, 185.0, ax);
+    float dW = (p.y - 1075.0) / 78.0;
+    float waist = exp(-dW * dW) * torsoMask;
+    float dH = (p.y - 870.0) / 92.0;
+    float hip = exp(-dH * dH);
+    float scaleX = 1.0 + fT * (-0.055 * shoulder - 0.068 * waist + 0.068 * hip);
+    q = vec3(p.x * scaleX, p.y, p.z);
+  }
+  return applyArmAbduct(q, armRad);
 }
 `;
 
@@ -93,6 +159,7 @@ const state = {
   gender: 'male',
   femaleT: 0,
   femaleTarget: 0,
+  armRad: (22 * Math.PI) / 180,
   skinOpacity: 0.32,
   muscleDepth: { 1: true, 2: true, 3: true, fascia: false },
   hiddenParts: new Set(), // "layerKey:partId"
@@ -157,8 +224,9 @@ let activeNeuroPulses = []; // { mesh, curve, offset }
 let activeNeuroPinData = []; // { pos3: [x,y,z], label, color, isSpine, offsetY }
 let skinMesh = null;
 
-// Track all custom shader uniforms that need uFemale updates
+// Track all custom shader uniforms that need uFemale / uArmRad updates
 const femaleUniforms = [];
+const sharedArmUniform = { value: state.armRad };
 
 // ============================================================================
 // 3. Three.js Renderer, Scene, Camera, Lights
@@ -281,6 +349,7 @@ function createBatchedMaterial(options) {
   const hiddenMask = createHiddenMaskTexture();
   const uniforms = {
     uFemale: { value: state.femaleT },
+    uArmRad: sharedArmUniform,
     uHoverId: { value: -1.0 },
     uSelectId: { value: -1.0 },
     uAux0: { value: -1.0 },
@@ -311,13 +380,19 @@ function createBatchedMaterial(options) {
         attribute float aPartId;
         varying float vPartId;
         uniform float uFemale;
+        uniform float uArmRad;
         ${WARP_FEMALE_GLSL}`
+      )
+      .replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+        objectNormal = applyArmAbductNormal(objectNormal, position, uArmRad);`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vPartId = aPartId;
-        transformed = applyFemaleWarp(transformed, uFemale);`
+        transformed = applyFemaleWarp(transformed, uFemale, uArmRad);`
       );
 
     shader.fragmentShader = shader.fragmentShader
@@ -378,6 +453,7 @@ function createPickingMaterial(layerOffset, isolateUniform, hiddenTexUniform) {
   return new THREE.ShaderMaterial({
     uniforms: {
       uFemale,
+      uArmRad: sharedArmUniform,
       uLayerOffset: { value: layerOffset },
       uIsolateId: isolateUniform,
       uHiddenTex: hiddenTexUniform,
@@ -386,10 +462,11 @@ function createPickingMaterial(layerOffset, isolateUniform, hiddenTexUniform) {
       attribute float aPartId;
       varying float vPartId;
       uniform float uFemale;
+      uniform float uArmRad;
       ${WARP_FEMALE_GLSL}
       void main() {
         vPartId = aPartId;
-        vec3 p = applyFemaleWarp(position, uFemale);
+        vec3 p = applyFemaleWarp(position, uFemale, uArmRad);
         gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
       }
     `,
@@ -487,6 +564,20 @@ async function loadSkinLayer() {
     depthWrite: false,
     side: THREE.FrontSide,
   });
+  skinMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uArmRad = sharedArmUniform;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
+      .replace(
+        '#include <morphnormal_vertex>',
+        `#include <morphnormal_vertex>\nobjectNormal = applyArmAbductNormal(objectNormal, position, uArmRad);`
+      )
+      .replace(
+        '#include <morphtarget_vertex>',
+        `#include <morphtarget_vertex>\ntransformed = applyArmAbduct(transformed, uArmRad);`
+      );
+  };
+  skinMat.customProgramCacheKey = () => 'skin-arm-abduct';
 
   skinMesh = new THREE.Mesh(srcGeo, skinMat);
   skinMesh.renderOrder = 10;
@@ -880,9 +971,10 @@ function buildMeridians() {
     });
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uFemale = uFemale;
+      shader.uniforms.uArmRad = sharedArmUniform;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', `#include <common>\nuniform float uFemale;\n${WARP_FEMALE_GLSL}`)
-        .replace('#include <begin_vertex>', `#include <begin_vertex>\ntransformed = applyFemaleWarp(transformed, uFemale);`);
+        .replace('#include <common>', `#include <common>\nuniform float uFemale;\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
+        .replace('#include <begin_vertex>', `#include <begin_vertex>\ntransformed = applyFemaleWarp(transformed, uFemale, uArmRad);`);
     };
     mat.customProgramCacheKey = () => 'meridian-tube-warped';
 
@@ -986,7 +1078,9 @@ function updateTungInstances() {
     const isSel = tp.id === selId;
     const isHov = tp.id === hovId;
     const isSameGroup = selGroup && tp.group === selGroup && tp.side === state.selected.point.side;
-    const scale = isSel ? 1.9 : isHov ? 1.65 : isSameGroup ? 1.45 : 1.15;
+    const isFinger = tp.zone === '11';
+    const baseScale = isFinger ? 0.52 : 1.15;
+    const scale = isSel ? (isFinger ? 0.95 : 1.9) : isHov ? (isFinger ? 0.8 : 1.65) : isSameGroup ? (isFinger ? 0.68 : 1.45) : baseScale;
     dummyObj.scale.setScalar(scale);
     dummyObj.rotation.set(0, Math.PI / 4, 0);
     dummyObj.updateMatrix();
@@ -1116,7 +1210,7 @@ function selectTungPoint(tp, fly = true) {
     const out = new THREE.Vector3(wx * 0.9, 0, wz);
     if (out.lengthSq() < 100) out.set(0, 0, wz >= -15 ? 1 : -1);
     out.normalize();
-    const dist = tp.zone === '11' || tp.zone === '22' || tp.zone === '66' ? 360 : 480;
+    const dist = tp.zone === '11' ? 210 : (tp.zone === '22' || tp.zone === '66') ? 360 : 480;
     const camPos = target.clone().add(out.multiplyScalar(dist)).add(new THREE.Vector3(0, 55, 0));
     animateCamera(camPos, target);
   }
@@ -2261,7 +2355,8 @@ const CAM_PRESETS = {
   back:  { pos: [0, 1080, -1950], tgt: [0, 1020, 0] },
   head:  { pos: [260, 1600, 620], tgt: [0, 1550, 0] },
   chest: { pos: [0, 1180, 920],   tgt: [0, 1130, 30] },
-  arm:   { pos: [720, 1160, 760], tgt: [210, 1110, 0] },
+  arm:   { pos: [920, 1140, 760], tgt: [350, 1080, 0] },
+  hand:  { pos: [620, 860, 420],  tgt: [480, 850, 35] },
   leg:   { pos: [220, 480, 1280], tgt: [0, 460, 0] },
 };
 
@@ -2355,6 +2450,7 @@ function buildLeftPanels() {
   const tungChipsEl = document.getElementById('tung-quick-chips');
   if (tungChipsEl && tungData) {
     const featuredTung = [
+      { code: '11.27-3', label: '五虎一～五' },
       { code: '22.05', label: '靈骨＋大白' },
       { code: '22.01', label: '重子＋重仙' },
       { code: '22.06', label: '中白＋下白' },
@@ -2813,6 +2909,11 @@ function wireUIEvents() {
   // Camera presets
   document.querySelectorAll('.cam-presets .chip-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (btn.dataset.cam === 'hand') {
+        const [hx, hy, hz] = warpFemaleJS(305, 795, 45, state.femaleT, false);
+        animateCamera([hx + 160, hy + 40, hz + 340], [hx, hy, hz]);
+        return;
+      }
       const p = CAM_PRESETS[btn.dataset.cam];
       if (p) animateCamera(p.pos, p.tgt);
     });
@@ -2841,6 +2942,20 @@ function wireUIEvents() {
       skinMesh.material.opacity = state.skinOpacity;
       skinMesh.material.depthWrite = state.skinOpacity > 0.92;
       skinMesh.visible = val > 0 && document.getElementById('chk-skin').checked;
+    }
+    requestRender();
+  });
+  document.getElementById('arm-spread').addEventListener('input', (e) => {
+    const deg = Number(e.target.value);
+    state.armRad = (deg * Math.PI) / 180;
+    sharedArmUniform.value = state.armRad;
+    document.getElementById('arm-spread-val').textContent = `${deg}°`;
+    updateAcupointInstances();
+    updateTungInstances();
+    if (state.tungMode) rebuildTungDaomaLines();
+    if (state.activeRulers.size > 0) rebuildActiveRulers();
+    if (state.neuroMode && state.selected?.type === 'point') {
+      buildNeuroOverlayForPoint(state.selected.point);
     }
     requestRender();
   });
