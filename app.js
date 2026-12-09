@@ -10,10 +10,10 @@ function armWeightJS(x, y) {
   const ax = Math.abs(x);
   const yMask = smoothstep(640, 680, y) * (1.0 - smoothstep(1425, 1475, y));
   if (yMask <= 0.001) return 0.0;
-  const shoulderBlend = smoothstep(1230, 1360, y);
-  const xLow = 194.0 + (166.0 - 194.0) * smoothstep(820, 1180, y);
-  const xStart = xLow - 8.0 + (148.0 - (xLow - 8.0)) * shoulderBlend;
-  const xEnd = xLow + 8.0 + (205.0 - (xLow + 8.0)) * shoulderBlend;
+  const shoulderBlend = smoothstep(1250, 1365, y);
+  const xLow = 194.0 + (157.0 - 194.0) * smoothstep(820, 1180, y);
+  const xStart = xLow - 7.0 + (148.0 - (xLow - 7.0)) * shoulderBlend;
+  const xEnd = xLow + 7.0 + (205.0 - (xLow + 7.0)) * shoulderBlend;
   return yMask * smoothstep(xStart, xEnd, ax);
 }
 
@@ -77,10 +77,10 @@ float calcArmWeight(vec3 p) {
   float ax = abs(p.x);
   float yMask = smoothstep(640.0, 680.0, p.y) * (1.0 - smoothstep(1425.0, 1475.0, p.y));
   if (yMask <= 0.001) return 0.0;
-  float shoulderBlend = smoothstep(1230.0, 1360.0, p.y);
-  float xLow = mix(194.0, 166.0, smoothstep(820.0, 1180.0, p.y));
-  float xStart = mix(xLow - 8.0, 148.0, shoulderBlend);
-  float xEnd   = mix(xLow + 8.0, 205.0, shoulderBlend);
+  float shoulderBlend = smoothstep(1250.0, 1365.0, p.y);
+  float xLow = mix(194.0, 157.0, smoothstep(820.0, 1180.0, p.y));
+  float xStart = mix(xLow - 7.0, 148.0, shoulderBlend);
+  float xEnd   = mix(xLow + 7.0, 205.0, shoulderBlend);
   return yMask * smoothstep(xStart, xEnd, ax);
 }
 
@@ -97,15 +97,19 @@ vec3 applyArmAbduct(vec3 p, float armRad) {
   return vec3(pivot.x + d.x * c - d.y * s, pivot.y + d.x * s + d.y * c, p.z);
 }
 
-vec3 applyArmAbductNormal(vec3 n, vec3 p, float armRad) {
-  if (armRad <= 0.0001) return n;
-  float w = calcArmWeight(p);
-  if (w <= 0.0001) return n;
-  float sgn = p.x >= 0.0 ? 1.0 : -1.0;
+vec3 rotateByArmAngle(vec3 v, vec3 refP, float armRad) {
+  if (armRad <= 0.0001) return v;
+  float w = calcArmWeight(refP);
+  if (w <= 0.0001) return v;
+  float sgn = refP.x >= 0.0 ? 1.0 : -1.0;
   float ang = sgn * armRad * w;
   float c = cos(ang);
   float s = sin(ang);
-  return normalize(vec3(n.x * c - n.y * s, n.x * s + n.y * c, n.z));
+  return vec3(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
+}
+
+vec3 applyArmAbductNormal(vec3 n, vec3 p, float armRad) {
+  return normalize(rotateByArmAngle(n, p, armRad));
 }
 
 vec3 applyFemaleWarp(vec3 p, float fT, float armRad) {
@@ -973,10 +977,17 @@ function buildMeridians() {
       shader.uniforms.uFemale = uFemale;
       shader.uniforms.uArmRad = sharedArmUniform;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', `#include <common>\nuniform float uFemale;\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
-        .replace('#include <begin_vertex>', `#include <begin_vertex>\ntransformed = applyFemaleWarp(transformed, uFemale, uArmRad);`);
+        .replace('#include <common>', `#include <common>\nattribute vec3 aCenter;\nuniform float uFemale;\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
+        .replace(
+          '#include <beginnormal_vertex>',
+          `#include <beginnormal_vertex>\nobjectNormal = applyArmAbductNormal(objectNormal, aCenter, uArmRad);`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>\nvec3 tubeOff = transformed - aCenter;\ntransformed = applyFemaleWarp(aCenter, uFemale, uArmRad) + rotateByArmAngle(tubeOff, aCenter, uArmRad);`
+        );
     };
-    mat.customProgramCacheKey = () => 'meridian-tube-warped';
+    mat.customProgramCacheKey = () => 'meridian-tube-warped-v2';
 
     for (const [side, segments] of Object.entries(mData.lines)) {
       const sideGroup = new THREE.Group();
@@ -996,9 +1007,24 @@ function buildMeridians() {
         }
         const curve = new THREE.CatmullRomCurve3(vecs);
         const segCount = Math.max(8, Math.min(220, Math.floor(vecs.length * 1.4)));
-        const tube = new THREE.TubeGeometry(curve, segCount, 1.55, 6, false);
+        const radialSegs = 6;
+        const tube = new THREE.TubeGeometry(curve, segCount, 1.55, radialSegs, false);
+        // Attach exact centerline anchor per ring vertex so cross-sections stay rigidly circular (never smear/balloon!)
+        const ringStride = radialSegs + 1;
+        const centers = new Float32Array(tube.attributes.position.count * 3);
+        const tmpC = new THREE.Vector3();
+        for (let i = 0; i <= segCount; i++) {
+          curve.getPointAt(i / segCount, tmpC);
+          for (let j = 0; j < ringStride; j++) {
+            const vi = (i * ringStride + j) * 3;
+            centers[vi] = tmpC.x;
+            centers[vi + 1] = tmpC.y;
+            centers[vi + 2] = tmpC.z;
+          }
+        }
+        tube.setAttribute('aCenter', new THREE.BufferAttribute(centers, 3));
         for (const attr of Object.keys(tube.attributes)) {
-          if (attr !== 'position' && attr !== 'normal') tube.deleteAttribute(attr);
+          if (attr !== 'position' && attr !== 'normal' && attr !== 'aCenter') tube.deleteAttribute(attr);
         }
         geos.push(tube);
       }
