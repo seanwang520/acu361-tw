@@ -1,0 +1,2264 @@
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+import { GLTFLoader } from './vendor/GLTFLoader.js';
+import { mergeGeometries } from './vendor/BufferGeometryUtils.js';
+
+// ============================================================================
+// 1. Unified Anatomical Female Warp (shared identically between JS & GLSL)
+// ============================================================================
+function warpFemaleJS(x, y, z, t, withBreast = false) {
+  if (t <= 0.0001) return [x, y, z];
+  const ax = Math.abs(x);
+  // Narrow shoulders gently (-5.5% around y=1365)
+  const shoulder = Math.exp(-Math.pow((y - 1365) / 95, 2));
+  // Taper waist on torso only (avoid pinching arms hanging at |x| > 165)
+  const torsoMask = 1.0 - smoothstep(140, 185, ax);
+  const waist = Math.exp(-Math.pow((y - 1075) / 78, 2)) * torsoMask;
+  // Widen hips/pelvis (+6.8% around y=870)
+  const hip = Math.exp(-Math.pow((y - 870) / 92, 2));
+
+  const scaleX = 1.0 + t * (-0.055 * shoulder - 0.068 * waist + 0.068 * hip);
+  let nx = x * scaleX;
+  let ny = y;
+  let nz = z;
+
+  // Subtle female anterior bust contour (skin mesh only; ribs/muscles remain true underneath)
+  if (withBreast && z > 45 && y > 1130 && y < 1380 && ax < 185) {
+    const bx = ax - 96.0;
+    const by = y - 1255.0;
+    const r2 = (bx * bx) / (56.0 * 56.0) + (by * by) / (54.0 * 54.0);
+    if (r2 < 3.5) {
+      const frontMask = smoothstep(55, 95, z);
+      const bump = Math.exp(-r2 * 1.15) * frontMask;
+      // Gentle anatomical teardrop drape
+      nz += t * 33.0 * bump;
+      ny -= t * 9.0 * bump;
+      nx += Math.sign(x) * t * 5.0 * bump;
+    }
+  }
+  return [nx, ny, nz];
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+const WARP_FEMALE_GLSL = `
+vec3 applyFemaleWarp(vec3 p, float fT) {
+  if (fT <= 0.0001) return p;
+  float ax = abs(p.x);
+  float dS = (p.y - 1365.0) / 95.0;
+  float shoulder = exp(-dS * dS);
+  float torsoMask = 1.0 - smoothstep(140.0, 185.0, ax);
+  float dW = (p.y - 1075.0) / 78.0;
+  float waist = exp(-dW * dW) * torsoMask;
+  float dH = (p.y - 870.0) / 92.0;
+  float hip = exp(-dH * dH);
+  float scaleX = 1.0 + fT * (-0.055 * shoulder - 0.068 * waist + 0.068 * hip);
+  return vec3(p.x * scaleX, p.y, p.z);
+}
+`;
+
+// Deterministic hash for subtle organic per-muscle color distinction
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+}
+
+function stripSide(name) {
+  return name.replace(/\.(l|r)$/i, '');
+}
+
+function getSideLabel(name) {
+  if (name.endsWith('.l')) return '左側';
+  if (name.endsWith('.r')) return '右側';
+  return '正中';
+}
+
+function getSideCodeLabel(side) {
+  if (side === 'L') return '左側';
+  if (side === 'R') return '右側';
+  return '正中線';
+}
+
+// ============================================================================
+// 2. Application State
+// ============================================================================
+const state = {
+  gender: 'male',
+  femaleT: 0,
+  femaleTarget: 0,
+  skinOpacity: 0.32,
+  muscleDepth: { 1: true, 2: true, 3: true, fascia: false },
+  hiddenParts: new Set(), // "layerKey:partId"
+  showPoints: true,
+  showMeridians: true,
+  showBothSides: true,
+  showFemaleGuides: false,
+  showLabels: true,
+  visibleMeridians: new Set(),
+  activeRulers: new Set(),
+  selected: null, // { type: 'point'|'muscle'|'bone', ... }
+  hovered: null,
+  isolated: null, // { layerKey, partId }
+  isDragging: false,
+  needsRender: true,
+  camAnim: null,
+};
+
+const MUSCLE_CORE_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3'];
+const MUSCLE_ALL_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia'];
+const PICKABLE_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia', 'bone'];
+const DEPTH_LABELS = { 1: '第1層・表淺', 2: '第2層・中層', 3: '第3層・深層', 0: '筋膜／滑囊' };
+
+// Loaded Data
+let twDict = null;
+let proxData = null;
+let allPoints = [];
+let pointById = new Map();
+let pointsByMeridian = new Map();
+let meridiansRaw = null;
+let rulersRaw = null;
+
+// Scene & Batched Anatomy Registries
+const loader = new GLTFLoader();
+const layers = {}; // key -> { mesh, pickMesh, material, uniforms, parts: [...], nameToId: Map }
+const pickingScene = new THREE.Scene();
+const pickTarget = new THREE.WebGLRenderTarget(1, 1, {
+  minFilter: THREE.NearestFilter,
+  magFilter: THREE.NearestFilter,
+  type: THREE.UnsignedByteType,
+});
+const pickPixel = new Uint8Array(4);
+
+// Acupoints, Meridians, Rulers, Female Guides
+let pointInstanced = null;
+let pointHighlightRing = null;
+let meridianGroups = new Map(); // merCode -> THREE.Group
+let rulerGroup = new THREE.Group();
+let femaleGuideGroup = new THREE.Group();
+let skinMesh = null;
+
+// Track all custom shader uniforms that need uFemale updates
+const femaleUniforms = [];
+
+// ============================================================================
+// 3. Three.js Renderer, Scene, Camera, Lights
+// ============================================================================
+const container = document.getElementById('canvas-container');
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  alpha: true,
+  powerPreference: 'high-performance',
+});
+const isMobileViewport = () => window.innerWidth <= 900;
+const getIdleDpr = () => Math.min(window.devicePixelRatio || 1, isMobileViewport() ? 1.5 : 2);
+const getDragDpr = () => Math.min(window.devicePixelRatio || 1, isMobileViewport() ? 1.0 : 1.25);
+
+function openMobileDrawer() {
+  document.getElementById('left-panel').classList.add('mobile-open');
+  document.getElementById('drawer-backdrop').classList.remove('hidden');
+}
+
+function closeMobileDrawer() {
+  document.getElementById('left-panel').classList.remove('mobile-open');
+  document.getElementById('drawer-backdrop').classList.add('hidden');
+}
+
+function openMobileSheet() {
+  if (isMobileViewport()) {
+    document.getElementById('right-panel').classList.add('mobile-sheet-open');
+  }
+}
+
+function closeMobileSheet() {
+  document.getElementById('right-panel').classList.remove('mobile-sheet-open');
+}
+
+renderer.setPixelRatio(getIdleDpr());
+renderer.setSize(container.clientWidth, container.clientHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(
+  38,
+  container.clientWidth / container.clientHeight,
+  15,
+  12000
+);
+camera.position.set(0, 900, 3020);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 860, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 140;
+controls.maxDistance = 5200;
+controls.update();
+
+// Studio Medical Lighting
+const hemiLight = new THREE.HemisphereLight(0xeef6ff, 0x2a3550, 0.95);
+scene.add(hemiLight);
+
+const keyLight = new THREE.DirectionalLight(0xfffaf2, 1.35);
+keyLight.position.set(1400, 2200, 1800);
+scene.add(keyLight);
+
+const fillLight = new THREE.DirectionalLight(0xa5d8ff, 0.72);
+fillLight.position.set(-1600, 1200, 900);
+scene.add(fillLight);
+
+const rimLight = new THREE.DirectionalLight(0xffedd5, 0.68);
+rimLight.position.set(0, 1500, -1800);
+scene.add(rimLight);
+
+scene.add(rulerGroup);
+scene.add(femaleGuideGroup);
+
+// Adaptive DPR for locked 60+ FPS during orbit drags
+let dprRestoreTimer = null;
+controls.addEventListener('start', () => {
+  state.isDragging = true;
+  state.camAnim = null;
+  hideTooltip();
+  if (dprRestoreTimer) clearTimeout(dprRestoreTimer);
+  renderer.setPixelRatio(getDragDpr());
+  requestRender();
+});
+controls.addEventListener('change', () => {
+  requestRender();
+});
+controls.addEventListener('end', () => {
+  state.isDragging = false;
+  dprRestoreTimer = setTimeout(() => {
+    renderer.setPixelRatio(getIdleDpr());
+    requestRender();
+  }, 140);
+});
+
+function requestRender() {
+  state.needsRender = true;
+}
+
+// ============================================================================
+// 4. Custom Batched Material + Picking Shader Builders
+// ============================================================================
+function createHiddenMaskTexture() {
+  const data = new Uint8Array(512 * 4);
+  const tex = new THREE.DataTexture(data, 512, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return { data, tex };
+}
+
+function createBatchedMaterial(options) {
+  const hiddenMask = createHiddenMaskTexture();
+  const uniforms = {
+    uFemale: { value: state.femaleT },
+    uHoverId: { value: -1.0 },
+    uSelectId: { value: -1.0 },
+    uAux0: { value: -1.0 },
+    uAux1: { value: -1.0 },
+    uAux2: { value: -1.0 },
+    uIsolateId: { value: -1.0 },
+    uHiddenTex: { value: hiddenMask.tex },
+  };
+  femaleUniforms.push(uniforms.uFemale);
+
+  const mat = new THREE.MeshStandardMaterial({
+    color: options.color ?? 0xffffff,
+    vertexColors: options.vertexColors ?? true,
+    roughness: options.roughness ?? 0.52,
+    metalness: options.metalness ?? 0.04,
+    transparent: options.transparent ?? false,
+    opacity: options.opacity ?? 1.0,
+    side: options.side ?? THREE.FrontSide,
+    depthWrite: options.depthWrite ?? true,
+  });
+
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        attribute float aPartId;
+        varying float vPartId;
+        uniform float uFemale;
+        ${WARP_FEMALE_GLSL}`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vPartId = aPartId;
+        transformed = applyFemaleWarp(transformed, uFemale);`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying float vPartId;
+        uniform float uHoverId;
+        uniform float uSelectId;
+        uniform float uAux0;
+        uniform float uAux1;
+        uniform float uAux2;
+        uniform float uIsolateId;
+        uniform sampler2D uHiddenTex;`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        if (uIsolateId >= 0.0) {
+          if (abs(vPartId - uIsolateId) > 0.5) discard;
+        } else if (texture2D(uHiddenTex, vec2((vPartId + 0.5) / 512.0, 0.5)).r > 0.5) {
+          discard;
+        }
+        bool isSel = (uSelectId >= 0.0 && abs(vPartId - uSelectId) < 0.5);
+        bool isHov = (uHoverId >= 0.0 && abs(vPartId - uHoverId) < 0.5);
+        bool isAux = (uAux0 >= 0.0 && abs(vPartId - uAux0) < 0.5)
+                  || (uAux1 >= 0.0 && abs(vPartId - uAux1) < 0.5)
+                  || (uAux2 >= 0.0 && abs(vPartId - uAux2) < 0.5);
+        if (isHov) {
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.22, 0.92, 1.0), 0.78);
+        } else if (isSel) {
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(1.0, 0.78, 0.18), 0.72);
+        } else if (isAux) {
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(1.0, 0.55, 0.22), 0.55);
+        }`
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+        if (uHoverId >= 0.0 && abs(vPartId - uHoverId) < 0.5) {
+          totalEmissiveRadiance += vec3(0.18, 0.55, 0.68);
+        } else if (uSelectId >= 0.0 && abs(vPartId - uSelectId) < 0.5) {
+          totalEmissiveRadiance += vec3(0.42, 0.25, 0.02);
+        } else if ((uAux0 >= 0.0 && abs(vPartId - uAux0) < 0.5)
+                || (uAux1 >= 0.0 && abs(vPartId - uAux1) < 0.5)
+                || (uAux2 >= 0.0 && abs(vPartId - uAux2) < 0.5)) {
+          totalEmissiveRadiance += vec3(0.24, 0.10, 0.02);
+        }`
+      );
+  };
+  mat.customProgramCacheKey = () => `batched-anatomy-${options.key || 'std'}`;
+  return { mat, uniforms, hiddenMask };
+}
+
+function createPickingMaterial(layerOffset, isolateUniform, hiddenTexUniform) {
+  const uFemale = { value: state.femaleT };
+  femaleUniforms.push(uFemale);
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uFemale,
+      uLayerOffset: { value: layerOffset },
+      uIsolateId: isolateUniform,
+      uHiddenTex: hiddenTexUniform,
+    },
+    vertexShader: `
+      attribute float aPartId;
+      varying float vPartId;
+      uniform float uFemale;
+      ${WARP_FEMALE_GLSL}
+      void main() {
+        vPartId = aPartId;
+        vec3 p = applyFemaleWarp(position, uFemale);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying float vPartId;
+      uniform float uLayerOffset;
+      uniform float uIsolateId;
+      uniform sampler2D uHiddenTex;
+      void main() {
+        if (uIsolateId >= 0.0) {
+          if (abs(vPartId - uIsolateId) > 0.5) discard;
+        } else if (texture2D(uHiddenTex, vec2((vPartId + 0.5) / 512.0, 0.5)).r > 0.5) {
+          discard;
+        }
+        float id = floor(vPartId + 0.5) + uLayerOffset;
+        float r = mod(id, 256.0) / 255.0;
+        float g = mod(floor(id / 256.0), 256.0) / 255.0;
+        float b = mod(floor(id / 65536.0), 256.0) / 255.0;
+        gl_FragColor = vec4(r, g, b, 1.0);
+      }
+    `,
+  });
+}
+
+// ============================================================================
+// 5. Load & Batch GLB Layers
+// ============================================================================
+function prepareGeometryForMerge(rawGeo, matrixWorld, partId, rgb) {
+  const g = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo.clone();
+  g.applyMatrix4(matrixWorld);
+  // Keep strictly position + normal to avoid attribute mismatches across meshes
+  for (const attr of Object.keys(g.attributes)) {
+    if (attr !== 'position' && attr !== 'normal') {
+      g.deleteAttribute(attr);
+    }
+  }
+  if (!g.attributes.normal) g.computeVertexNormals();
+  const count = g.attributes.position.count;
+  const partIds = new Float32Array(count);
+  partIds.fill(partId);
+  g.setAttribute('aPartId', new THREE.BufferAttribute(partIds, 1));
+
+  const colors = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    colors[i * 3] = rgb[0];
+    colors[i * 3 + 1] = rgb[1];
+    colors[i * 3 + 2] = rgb[2];
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return g;
+}
+
+async function loadSkinLayer() {
+  const gltf = await loader.loadAsync('./data/body/skin.glb');
+  gltf.scene.updateMatrixWorld(true);
+  let srcGeo = null;
+  gltf.scene.traverse((c) => {
+    if (c.isMesh && !srcGeo) {
+      srcGeo = c.geometry.clone();
+      srcGeo.applyMatrix4(c.matrixWorld);
+    }
+  });
+  if (!srcGeo) return;
+  if (!srcGeo.attributes.normal) srcGeo.computeVertexNormals();
+
+  // Precompute anatomically smooth Female morph target (with recomputed normals!)
+  const posAttr = srcGeo.attributes.position;
+  const femalePositions = new Float32Array(posAttr.count * 3);
+  for (let i = 0; i < posAttr.count; i++) {
+    const [nx, ny, nz] = warpFemaleJS(
+      posAttr.getX(i),
+      posAttr.getY(i),
+      posAttr.getZ(i),
+      1.0,
+      true
+    );
+    femalePositions[i * 3] = nx;
+    femalePositions[i * 3 + 1] = ny;
+    femalePositions[i * 3 + 2] = nz;
+  }
+  const femaleGeoTmp = srcGeo.clone();
+  femaleGeoTmp.setAttribute('position', new THREE.BufferAttribute(femalePositions, 3));
+  femaleGeoTmp.computeVertexNormals();
+
+  srcGeo.morphAttributes.position = [new THREE.BufferAttribute(femalePositions, 3)];
+  srcGeo.morphAttributes.normal = [femaleGeoTmp.attributes.normal.clone()];
+  femaleGeoTmp.dispose();
+
+  const skinMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdfb99f,
+    roughness: 0.62,
+    metalness: 0.0,
+    transparent: true,
+    opacity: state.skinOpacity,
+    depthWrite: false,
+    side: THREE.FrontSide,
+  });
+
+  skinMesh = new THREE.Mesh(srcGeo, skinMat);
+  skinMesh.renderOrder = 10;
+  skinMesh.morphTargetInfluences = [state.femaleT];
+  scene.add(skinMesh);
+  requestRender();
+}
+
+async function loadMuscleLayer() {
+  setStatus('muscle', '載入中…');
+  const gltf = await loader.loadAsync('./data/body/muscle.glb');
+  gltf.scene.updateMatrixWorld(true);
+
+  const buckets = {
+    muscle_l1: { geos: [], parts: [], map: new Map(), offset: 1, roughness: 0.45 },
+    muscle_l2: { geos: [], parts: [], map: new Map(), offset: 500, roughness: 0.48 },
+    muscle_l3: { geos: [], parts: [], map: new Map(), offset: 1000, roughness: 0.50 },
+    muscle_fascia: { geos: [], parts: [], map: new Map(), offset: 1500, roughness: 0.60, transparent: true, opacity: 0.55 },
+  };
+
+  gltf.scene.traverse((c) => {
+    if (!c.isMesh) return;
+    const name = c.userData?.name || c.parent?.userData?.name || c.name || 'Muscle';
+    const base = stripSide(name);
+    const meta = twDict.muscles[base] || { zh: base, cat: 'muscle', depth: 1 };
+    const h = hashString(base);
+
+    let bucketKey = 'muscle_fascia';
+    let depth = meta.depth ?? 0;
+    let rgb;
+
+    if (meta.cat === 'muscle' || meta.cat === 'tendon') {
+      if (depth === 1) bucketKey = 'muscle_l1';
+      else if (depth === 2) bucketKey = 'muscle_l2';
+      else { bucketKey = 'muscle_l3'; depth = 3; }
+
+      if (meta.cat === 'tendon') {
+        rgb = [0.86, 0.81, 0.72];
+      } else if (depth === 1) {
+        // Superficial: classic anatomical crimson-rose
+        rgb = [0.68 + h * 0.18, 0.22 + ((h * 7) % 1) * 0.12, 0.21 + ((h * 13) % 1) * 0.10];
+      } else if (depth === 2) {
+        // Intermediate: slightly warmer terracotta-red for instant visual depth separation
+        rgb = [0.62 + h * 0.17, 0.26 + ((h * 7) % 1) * 0.12, 0.20 + ((h * 13) % 1) * 0.10];
+      } else {
+        // Deep: deeper burgundy-mahogany
+        rgb = [0.54 + h * 0.16, 0.21 + ((h * 7) % 1) * 0.11, 0.24 + ((h * 13) % 1) * 0.11];
+      }
+    } else {
+      depth = 0;
+      rgb = meta.cat === 'bursa' ? [0.58, 0.72, 0.80] : [0.76, 0.74, 0.68];
+    }
+
+    const bk = buckets[bucketKey];
+    const id = bk.parts.length;
+    bk.geos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+    bk.parts.push({ id, name, base, side: getSideLabel(name), zh: meta.zh, cat: meta.cat, depth });
+    bk.map.set(name, id);
+  });
+
+  let totalCore = 0;
+  for (const [key, bk] of Object.entries(buckets)) {
+    if (!bk.geos.length) continue;
+    const merged = mergeGeometries(bk.geos, false);
+    bk.geos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({
+      key,
+      roughness: bk.roughness,
+      metalness: 0.05,
+      transparent: bk.transparent || false,
+      opacity: bk.opacity ?? 1.0,
+    });
+    const mesh = new THREE.Mesh(merged, mat);
+    scene.add(mesh);
+
+    const pickMat = createPickingMaterial(bk.offset, uniforms.uIsolateId, uniforms.uHiddenTex);
+    const pickMesh = new THREE.Mesh(merged, pickMat);
+    pickingScene.add(pickMesh);
+
+    layers[key] = {
+      mesh,
+      pickMesh,
+      uniforms,
+      hiddenMask,
+      parts: bk.parts,
+      nameToId: bk.map,
+      layerOffset: bk.offset,
+    };
+    if (key !== 'muscle_fascia') totalCore += bk.parts.length;
+  }
+
+  syncMuscleVisibility();
+  setStatus('muscle', `已載入 (${totalCore}肌)`, true);
+  updatePerfBadge();
+  requestRender();
+}
+
+function findMuscleEntry(mName) {
+  for (const key of MUSCLE_ALL_KEYS) {
+    const lyr = layers[key];
+    if (!lyr) continue;
+    const id = lyr.nameToId.get(mName);
+    if (id !== undefined) return { layerKey: key, id, part: lyr.parts[id] };
+  }
+  return null;
+}
+
+function syncMuscleVisibility() {
+  const masterOn = document.getElementById('chk-muscle').checked;
+  if (layers.muscle_l1) layers.muscle_l1.mesh.visible = masterOn && state.muscleDepth[1];
+  if (layers.muscle_l2) layers.muscle_l2.mesh.visible = masterOn && state.muscleDepth[2];
+  if (layers.muscle_l3) layers.muscle_l3.mesh.visible = masterOn && state.muscleDepth[3];
+  if (layers.muscle_fascia) layers.muscle_fascia.mesh.visible = masterOn && state.muscleDepth.fascia;
+
+  // Update quick preset highlight & bottom peel pill label
+  const d1 = state.muscleDepth[1], d2 = state.muscleDepth[2], d3 = state.muscleDepth[3];
+  document.querySelectorAll('.depth-btn').forEach((b) => b.classList.remove('active'));
+  let pillLabel = '🔪 肌肉剝層：自訂';
+  if (d1 && d2 && d3) {
+    document.querySelector('[data-depth-preset="all"]')?.classList.add('active');
+    pillLabel = '🔪 肌肉剝層：3 層全開';
+  } else if (!d1 && d2 && d3) {
+    document.querySelector('[data-depth-preset="peel1"]')?.classList.add('active');
+    pillLabel = '🔪 已剝表淺層（露中＋深層）';
+  } else if (!d1 && !d2 && d3) {
+    document.querySelector('[data-depth-preset="deep"]')?.classList.add('active');
+    pillLabel = '🔪 只看第 3 層深層肌';
+  }
+  const pill = document.getElementById('btn-peel-cycle');
+  if (pill) pill.textContent = pillLabel;
+
+  updatePerfBadge();
+  requestRender();
+}
+
+function applyMuscleDepthPreset(preset) {
+  document.getElementById('chk-muscle').checked = true;
+  if (preset === 'all') {
+    state.muscleDepth[1] = true;
+    state.muscleDepth[2] = true;
+    state.muscleDepth[3] = true;
+  } else if (preset === 'peel1') {
+    state.muscleDepth[1] = false;
+    state.muscleDepth[2] = true;
+    state.muscleDepth[3] = true;
+  } else if (preset === 'deep') {
+    state.muscleDepth[1] = false;
+    state.muscleDepth[2] = false;
+    state.muscleDepth[3] = true;
+  }
+  document.getElementById('chk-muscle-l1').checked = state.muscleDepth[1];
+  document.getElementById('chk-muscle-l2').checked = state.muscleDepth[2];
+  document.getElementById('chk-muscle-l3').checked = state.muscleDepth[3];
+  syncMuscleVisibility();
+}
+
+async function loadBoneLayer() {
+  setStatus('bone', '載入中…');
+  const gltf = await loader.loadAsync('./data/body/bone.glb');
+  gltf.scene.updateMatrixWorld(true);
+
+  const geos = [], parts = [], nameMap = new Map();
+  gltf.scene.traverse((c) => {
+    if (!c.isMesh) return;
+    const name = c.userData?.name || c.parent?.userData?.name || c.name || 'Bone';
+    const base = stripSide(name);
+    const zh = twDict.bones[base] || base;
+    const id = parts.length;
+    const h = hashString(base);
+    const v = 0.84 + h * 0.11;
+    const rgb = [v, v * 0.96, v * 0.86];
+    geos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+    parts.push({ id, name, base, side: getSideLabel(name), zh, cat: 'bone' });
+    nameMap.set(name, id);
+  });
+
+  const merged = mergeGeometries(geos, false);
+  geos.forEach((g) => g.dispose());
+  const { mat, uniforms, hiddenMask } = createBatchedMaterial({
+    key: 'bone',
+    roughness: 0.56,
+    metalness: 0.03,
+  });
+  const mesh = new THREE.Mesh(merged, mat);
+  mesh.visible = document.getElementById('chk-bone').checked;
+  scene.add(mesh);
+
+  const pickMat = createPickingMaterial(2000.0, uniforms.uIsolateId, uniforms.uHiddenTex);
+  const pickMesh = new THREE.Mesh(merged, pickMat);
+  pickMesh.visible = mesh.visible;
+  pickingScene.add(pickMesh);
+
+  layers.bone = {
+    mesh,
+    pickMesh,
+    uniforms,
+    hiddenMask,
+    parts,
+    nameToId: nameMap,
+    layerOffset: 2000,
+  };
+
+  setStatus('bone', `已載入 (${parts.length}骨)`, true);
+  updatePerfBadge();
+  requestRender();
+}
+
+const OPTIONAL_COLORS = {
+  organ: [0.68, 0.36, 0.36],
+  ligament: [0.78, 0.75, 0.62],
+  vessel: [0.78, 0.16, 0.18],
+  nerve: [0.92, 0.80, 0.22],
+};
+
+async function loadOptionalLayer(layerKey) {
+  if (layers[layerKey]) {
+    layers[layerKey].mesh.visible = true;
+    requestRender();
+    return;
+  }
+  setStatus(layerKey, '載入中…');
+  const gltf = await loader.loadAsync(`./data/body/${layerKey}.glb`);
+  gltf.scene.updateMatrixWorld(true);
+
+  const geos = [];
+  const baseRgb = OPTIONAL_COLORS[layerKey] || [0.7, 0.7, 0.7];
+  let idx = 0;
+  gltf.scene.traverse((c) => {
+    if (!c.isMesh) return;
+    const name = c.userData?.name || c.parent?.userData?.name || c.name || `${layerKey}_${idx}`;
+    const h = hashString(name);
+    let rgb = [
+      Math.min(1, baseRgb[0] * (0.88 + h * 0.24)),
+      Math.min(1, baseRgb[1] * (0.88 + h * 0.24)),
+      Math.min(1, baseRgb[2] * (0.88 + h * 0.24)),
+    ];
+    if (layerKey === 'vessel' && name.toLowerCase().includes('vein')) {
+      rgb = [0.22, 0.42, 0.78]; // veins in anatomical blue!
+    }
+    geos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, idx++, rgb));
+  });
+
+  const merged = mergeGeometries(geos, false);
+  geos.forEach((g) => g.dispose());
+  const { mat, uniforms } = createBatchedMaterial({
+    key: layerKey,
+    roughness: layerKey === 'organ' ? 0.42 : 0.55,
+  });
+  const mesh = new THREE.Mesh(merged, mat);
+  mesh.visible = document.getElementById(`chk-${layerKey}`).checked;
+  scene.add(mesh);
+  layers[layerKey] = { mesh, uniforms, parts: [] };
+  setStatus(layerKey, '已載入', true);
+  updatePerfBadge();
+  requestRender();
+}
+
+function setStatus(key, text, ready = false) {
+  const el = document.getElementById(`status-${key}`);
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('ready', ready);
+}
+
+// ============================================================================
+// 6. Build Acupoints (InstancedMesh), 14 Meridians, Rulers & Female Guides
+// ============================================================================
+const dummyObj = new THREE.Object3D();
+const tmpColor = new THREE.Color();
+
+function buildAcupoints() {
+  const geo = new THREE.SphereGeometry(4.2, 12, 10);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.28,
+    metalness: 0.15,
+    emissive: 0x111827,
+    emissiveIntensity: 0.35,
+  });
+  pointInstanced = new THREE.InstancedMesh(geo, mat, allPoints.length);
+  pointInstanced.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  pointInstanced.renderOrder = 20;
+  scene.add(pointInstanced);
+
+  // Selected glowing halo ring
+  const haloGeo = new THREE.SphereGeometry(8.2, 18, 14);
+  const haloMat = new THREE.MeshBasicMaterial({
+    color: 0xfbbf24,
+    transparent: true,
+    opacity: 0.45,
+    depthTest: true,
+  });
+  pointHighlightRing = new THREE.Mesh(haloGeo, haloMat);
+  pointHighlightRing.visible = false;
+  pointHighlightRing.renderOrder = 25;
+  scene.add(pointHighlightRing);
+
+  updateAcupointInstances();
+}
+
+function isPointVisible(p) {
+  if (!state.showPoints) return false;
+  if (!state.visibleMeridians.has(p.meridian)) return false;
+  if (!state.showBothSides && p.side === 'R') return false;
+  return true;
+}
+
+function updateAcupointInstances() {
+  if (!pointInstanced) return;
+  const selId = state.selected?.type === 'point' ? state.selected.point.id : null;
+  const hovId = state.hovered?.type === 'point' ? state.hovered.point.id : null;
+  let selPos = null;
+
+  for (let i = 0; i < allPoints.length; i++) {
+    const p = allPoints[i];
+    const vis = isPointVisible(p);
+    if (!vis) {
+      dummyObj.position.set(0, -99999, 0);
+      dummyObj.scale.setScalar(0.0001);
+      dummyObj.updateMatrix();
+      pointInstanced.setMatrixAt(i, dummyObj.matrix);
+      continue;
+    }
+
+    const [wx, wy, wz] = warpFemaleJS(p.pos[0], p.pos[1], p.pos[2], state.femaleT, false);
+    dummyObj.position.set(wx, wy, wz);
+    const isSel = p.id === selId;
+    const isHov = p.id === hovId;
+    const isFemChest = state.gender === 'female' && twDict.points[p.code]?.female_chest;
+    const scale = isSel ? 1.85 : isHov ? 1.55 : p.extra ? 1.35 : 1.0;
+    dummyObj.scale.setScalar(scale);
+    dummyObj.updateMatrix();
+    pointInstanced.setMatrixAt(i, dummyObj.matrix);
+
+    if (isSel) {
+      tmpColor.setHex(0xfef08a);
+      selPos = [wx, wy, wz];
+    } else if (isHov) {
+      tmpColor.setHex(0xffffff);
+    } else if (isFemChest) {
+      tmpColor.setHex(0xf472b6);
+    } else if (p.extra) {
+      tmpColor.setHex(0x34d399);
+    } else {
+      tmpColor.set(twDict.meridians[p.meridian]?.color || '#38bdf8');
+    }
+    pointInstanced.setColorAt(i, tmpColor);
+  }
+
+  pointInstanced.instanceMatrix.needsUpdate = true;
+  if (pointInstanced.instanceColor) pointInstanced.instanceColor.needsUpdate = true;
+
+  if (selPos) {
+    pointHighlightRing.position.set(selPos[0], selPos[1], selPos[2]);
+    pointHighlightRing.visible = true;
+  } else {
+    pointHighlightRing.visible = false;
+  }
+  requestRender();
+}
+
+function buildMeridians() {
+  for (const [code, mData] of Object.entries(meridiansRaw.meridians)) {
+    const group = new THREE.Group();
+    const color = new THREE.Color(twDict.meridians[code]?.color || '#38bdf8');
+
+    const uFemale = { value: state.femaleT };
+    femaleUniforms.push(uFemale);
+
+    const mat = new THREE.MeshStandardMaterial({
+      color,
+      emissive: color,
+      emissiveIntensity: 0.35,
+      roughness: 0.35,
+      metalness: 0.05,
+    });
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uFemale = uFemale;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', `#include <common>\nuniform float uFemale;\n${WARP_FEMALE_GLSL}`)
+        .replace('#include <begin_vertex>', `#include <begin_vertex>\ntransformed = applyFemaleWarp(transformed, uFemale);`);
+    };
+    mat.customProgramCacheKey = () => 'meridian-tube-warped';
+
+    for (const [side, segments] of Object.entries(mData.lines)) {
+      const sideGroup = new THREE.Group();
+      sideGroup.userData.side = side;
+      const geos = [];
+      for (const seg of segments) {
+        if (!seg.points || seg.points.length < 2) continue;
+        // Decimate slightly (every 2nd sample) for sleek ultra-light smooth tubes
+        const vecs = [];
+        for (let i = 0; i < seg.points.length; i += 2) {
+          const pt = seg.points[i];
+          vecs.push(new THREE.Vector3(pt[0], pt[1], pt[2]));
+        }
+        const last = seg.points[seg.points.length - 1];
+        if (vecs[vecs.length - 1].distanceToSquared(new THREE.Vector3(last[0], last[1], last[2])) > 0.1) {
+          vecs.push(new THREE.Vector3(last[0], last[1], last[2]));
+        }
+        const curve = new THREE.CatmullRomCurve3(vecs);
+        const segCount = Math.max(8, Math.min(220, Math.floor(vecs.length * 1.4)));
+        const tube = new THREE.TubeGeometry(curve, segCount, 1.55, 6, false);
+        for (const attr of Object.keys(tube.attributes)) {
+          if (attr !== 'position' && attr !== 'normal') tube.deleteAttribute(attr);
+        }
+        geos.push(tube);
+      }
+      if (geos.length) {
+        const merged = mergeGeometries(geos, false);
+        geos.forEach((g) => g.dispose());
+        const mesh = new THREE.Mesh(merged, mat);
+        mesh.renderOrder = 15;
+        sideGroup.add(mesh);
+      }
+      group.add(sideGroup);
+    }
+
+    meridianGroups.set(code, group);
+    scene.add(group);
+  }
+  updateMeridianVisibility();
+}
+
+function updateMeridianVisibility() {
+  for (const [code, group] of meridianGroups.entries()) {
+    const showMer = state.showMeridians && state.visibleMeridians.has(code);
+    group.visible = showMer;
+    if (showMer) {
+      for (const child of group.children) {
+        child.visible = state.showBothSides || child.userData.side !== 'R';
+      }
+    }
+  }
+  requestRender();
+}
+
+function buildFemaleGuides() {
+  femaleGuideGroup.clear();
+  const fg = twDict.female_guides;
+  if (!fg) return;
+
+  const makeGuide = (pts, colorHex, radius = 1.9, zLift = 5.0) => {
+    const vecs = pts.map((p) => {
+      const [wx, wy, wz] = warpFemaleJS(p[0], p[1], p[2], state.femaleT, false);
+      return new THREE.Vector3(wx, wy, wz + zLift);
+    });
+    const curve = new THREE.CatmullRomCurve3(vecs);
+    const geo = new THREE.TubeGeometry(curve, 48, radius, 8, false);
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = 30;
+    return mesh;
+  };
+
+  // Left & right midclavicular lines (鎖骨中線 = 旁開 4 寸) in luminous pink
+  femaleGuideGroup.add(makeGuide(fg.midclavicular_L, 0xf472b6, 2.0, 6.0));
+  femaleGuideGroup.add(makeGuide(fg.midclavicular_R, 0xf472b6, 2.0, 6.0));
+  // 4th intercostal space (膻中 / ST17 / 天池) in luminous cyan
+  femaleGuideGroup.add(makeGuide(fg.intercostal_4, 0x22d3ee, 2.1, 6.0));
+  // 5th intercostal space (中庭 / 乳根) in softer cyan
+  femaleGuideGroup.add(makeGuide(fg.intercostal_5, 0x38bdf8, 1.5, 6.0));
+
+  femaleGuideGroup.visible = state.showFemaleGuides;
+}
+
+function rebuildActiveRulers() {
+  rulerGroup.clear();
+  if (state.activeRulers.size === 0) return;
+  const matLine = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+  const matEnd = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+  const tickMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+
+  for (const r of rulersRaw.rulers) {
+    if (!state.activeRulers.has(r.id)) continue;
+    for (const inst of r.instances) {
+      if (!state.showBothSides && inst.side === 'R') continue;
+      const a = warpFemaleJS(inst.a[0], inst.a[1], inst.a[2], state.femaleT, false);
+      const b = warpFemaleJS(inst.b[0], inst.b[1], inst.b[2], state.femaleT, false);
+      const va = new THREE.Vector3(a[0], a[1], a[2]);
+      const vb = new THREE.Vector3(b[0], b[1], b[2]);
+      // Offset slightly outward from body center X/Z so ruler is easy to read
+      const mid = va.clone().add(vb).multiplyScalar(0.5);
+      const outDir = new THREE.Vector3(mid.x, 0, mid.z);
+      if (outDir.lengthSq() < 1) outDir.set(0, 0, 1);
+      outDir.normalize().multiplyScalar(14);
+      va.add(outDir);
+      vb.add(outDir);
+
+      const lineCurve = new THREE.LineCurve3(va, vb);
+      const tube = new THREE.Mesh(new THREE.TubeGeometry(lineCurve, 4, 1.4, 6, false), matLine);
+      rulerGroup.add(tube);
+
+      const endA = new THREE.Mesh(new THREE.SphereGeometry(4.2, 10, 8), matEnd);
+      endA.position.copy(va);
+      const endB = new THREE.Mesh(new THREE.SphereGeometry(4.2, 10, 8), matEnd);
+      endB.position.copy(vb);
+      rulerGroup.add(endA, endB);
+
+      // Cun division ticks
+      const steps = Math.max(2, Math.round(r.cun));
+      for (let s = 1; s < steps; s++) {
+        const p = va.clone().lerp(vb, s / steps);
+        const tick = new THREE.Mesh(new THREE.SphereGeometry(2.3, 8, 6), tickMat);
+        tick.position.copy(p);
+        rulerGroup.add(tick);
+      }
+    }
+  }
+  requestRender();
+}
+
+// ============================================================================
+// 7. Sub-Millisecond Picking (Screen-Space Points + 1x1 GPU ID Buffer)
+// ============================================================================
+const projVec = new THREE.Vector3();
+
+function pickAcupointScreen(mx, my, w, h) {
+  if (!state.showPoints) return null;
+  let best = null;
+  const hitR = isMobileViewport() ? 24 : 15;
+  let bestDist2 = hitR * hitR;
+  let bestZ = Infinity;
+
+  for (let i = 0; i < allPoints.length; i++) {
+    const p = allPoints[i];
+    if (!isPointVisible(p)) continue;
+    const [wx, wy, wz] = warpFemaleJS(p.pos[0], p.pos[1], p.pos[2], state.femaleT, false);
+    projVec.set(wx, wy, wz).project(camera);
+    if (projVec.z < -1 || projVec.z > 1) continue;
+    const sx = (projVec.x * 0.5 + 0.5) * w;
+    const sy = (-projVec.y * 0.5 + 0.5) * h;
+    const dx = sx - mx;
+    const dy = sy - my;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestDist2 && projVec.z < bestZ + 0.015) {
+      // Prefer closer to camera if two overlap
+      if (!best || projVec.z < bestZ - 0.005 || d2 < bestDist2 * 0.6) {
+        best = p;
+        bestDist2 = d2;
+        bestZ = projVec.z;
+      }
+    }
+  }
+  return best;
+}
+
+function pickAnatomyGPU(mx, my, w, h) {
+  // Sync pickMesh visibility with visible scene meshes
+  let anyPickable = false;
+  for (const key of PICKABLE_KEYS) {
+    const lyr = layers[key];
+    if (!lyr) continue;
+    lyr.pickMesh.visible = lyr.mesh.visible;
+    if (lyr.pickMesh.visible) anyPickable = true;
+  }
+  if (!anyPickable) return null;
+
+  const prevClearColor = renderer.getClearColor(new THREE.Color());
+  const prevClearAlpha = renderer.getClearAlpha();
+
+  camera.setViewOffset(w, h, Math.floor(mx), Math.floor(my), 1, 1);
+  renderer.setRenderTarget(pickTarget);
+  renderer.setClearColor(0x000000, 0);
+  renderer.clear();
+  renderer.render(pickingScene, camera);
+  renderer.readRenderTargetPixels(pickTarget, 0, 0, 1, 1, pickPixel);
+  renderer.setRenderTarget(null);
+  camera.clearViewOffset();
+  renderer.setClearColor(prevClearColor, prevClearAlpha);
+
+  const id = pickPixel[0] + (pickPixel[1] << 8) + (pickPixel[2] << 16);
+  if (id === 0) return null;
+  if (id >= 2000 && layers.bone) {
+    const part = layers.bone.parts[id - 2000];
+    return part ? { type: 'bone', layerKey: 'bone', part } : null;
+  }
+  if (id >= 1500 && layers.muscle_fascia) {
+    const part = layers.muscle_fascia.parts[id - 1500];
+    return part ? { type: 'muscle', layerKey: 'muscle_fascia', part } : null;
+  }
+  if (id >= 1000 && layers.muscle_l3) {
+    const part = layers.muscle_l3.parts[id - 1000];
+    return part ? { type: 'muscle', layerKey: 'muscle_l3', part } : null;
+  }
+  if (id >= 500 && layers.muscle_l2) {
+    const part = layers.muscle_l2.parts[id - 500];
+    return part ? { type: 'muscle', layerKey: 'muscle_l2', part } : null;
+  }
+  if (id >= 1 && layers.muscle_l1) {
+    const part = layers.muscle_l1.parts[id - 1];
+    return part ? { type: 'muscle', layerKey: 'muscle_l1', part } : null;
+  }
+  return null;
+}
+
+function pickAtPointer(clientX, clientY) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  const mx = clientX - rect.left;
+  const my = clientY - rect.top;
+  if (mx < 0 || my < 0 || mx > rect.width || my > rect.height) return null;
+
+  // 1. Prioritize acupoint hits when visible
+  const pt = pickAcupointScreen(mx, my, rect.width, rect.height);
+  if (pt) return { type: 'point', point: pt };
+
+  // 2. Fall back to 1x1 GPU ID-buffer pick across all 675 muscles & 246 bones
+  return pickAnatomyGPU(mx, my, rect.width, rect.height);
+}
+
+// ============================================================================
+// 8. Selection, Highlighting, Camera Glide & Inspector UI
+// ============================================================================
+function clearHighlights() {
+  for (const key of PICKABLE_KEYS) {
+    const lyr = layers[key];
+    if (!lyr) continue;
+    lyr.uniforms.uSelectId.value = -1;
+    lyr.uniforms.uAux0.value = -1;
+    lyr.uniforms.uAux1.value = -1;
+    lyr.uniforms.uAux2.value = -1;
+  }
+}
+
+function clearIsolation() {
+  state.isolated = null;
+  for (const key of PICKABLE_KEYS) {
+    const lyr = layers[key];
+    if (lyr) lyr.uniforms.uIsolateId.value = -1;
+  }
+  syncMuscleVisibility();
+  if (layers.bone) layers.bone.mesh.visible = document.getElementById('chk-bone').checked;
+}
+
+function setHoverHighlight(hit) {
+  state.hovered = hit;
+  for (const key of PICKABLE_KEYS) {
+    const lyr = layers[key];
+    if (!lyr) continue;
+    lyr.uniforms.uHoverId.value =
+      hit && (hit.type === 'muscle' || hit.type === 'bone') && hit.layerKey === key
+        ? hit.part.id
+        : -1;
+  }
+  updateAcupointInstances();
+  requestRender();
+}
+
+function hideAnatomyPart(layerKey, partId) {
+  const lyr = layers[layerKey];
+  if (!lyr || !lyr.hiddenMask) return;
+  const token = `${layerKey}:${partId}`;
+  state.hiddenParts.add(token);
+  lyr.hiddenMask.data[partId * 4] = 255;
+  lyr.hiddenMask.tex.needsUpdate = true;
+  updateHiddenCountUI();
+  clearSelection();
+}
+
+function restoreAllHiddenParts() {
+  state.hiddenParts.clear();
+  for (const key of PICKABLE_KEYS) {
+    const lyr = layers[key];
+    if (lyr?.hiddenMask) {
+      lyr.hiddenMask.data.fill(0);
+      lyr.hiddenMask.tex.needsUpdate = true;
+    }
+  }
+  updateHiddenCountUI();
+  requestRender();
+}
+
+function updateHiddenCountUI() {
+  const n = state.hiddenParts.size;
+  document.getElementById('hidden-count').textContent = n;
+  document.getElementById('btn-restore-hidden').classList.toggle('hidden', n === 0);
+}
+
+function selectPoint(pt, fly = true) {
+  clearIsolation();
+  clearHighlights();
+  state.selected = { type: 'point', point: pt };
+
+  // Make sure the point's meridian is visible
+  if (!state.visibleMeridians.has(pt.meridian)) {
+    state.visibleMeridians.add(pt.meridian);
+    syncMeridianCheckboxes();
+    updateMeridianVisibility();
+  }
+  if (pt.side === 'R' && !state.showBothSides) {
+    state.showBothSides = true;
+    document.getElementById('chk-side-both').checked = true;
+    updateMeridianVisibility();
+  }
+
+  // Auto-highlight underlying muscles (across all 3 depth layers!) + nearest bone
+  const nearbyMuscles = proxData.point_muscles[pt.id] || [];
+  const auxSlotUsed = {};
+  nearbyMuscles.slice(0, 3).forEach((m, idx) => {
+    const entry = findMuscleEntry(m.name);
+    if (!entry) return;
+    const lyr = layers[entry.layerKey];
+    if (idx === 0) {
+      lyr.uniforms.uSelectId.value = entry.id;
+    } else {
+      const slot = auxSlotUsed[entry.layerKey] || 0;
+      if (slot === 0) lyr.uniforms.uAux0.value = entry.id;
+      else if (slot === 1) lyr.uniforms.uAux1.value = entry.id;
+      else if (slot === 2) lyr.uniforms.uAux2.value = entry.id;
+      auxSlotUsed[entry.layerKey] = slot + 1;
+    }
+  });
+  if (layers.bone && pt.nearest_bone) {
+    const bid = layers.bone.nameToId.get(pt.nearest_bone);
+    if (bid !== undefined) layers.bone.uniforms.uAux0.value = bid;
+  }
+
+  updateAcupointInstances();
+  renderPointInspector(pt);
+  document.getElementById('btn-clear-selection').classList.remove('hidden');
+
+  if (fly) {
+    const [wx, wy, wz] = warpFemaleJS(pt.pos[0], pt.pos[1], pt.pos[2], state.femaleT, false);
+    const target = new THREE.Vector3(wx, wy, wz);
+    // Compute natural outward viewing direction from body axis
+    const out = new THREE.Vector3(wx * 0.9, 0, wz);
+    if (out.lengthSq() < 100) out.set(0, 0, wz >= -15 ? 1 : -1);
+    out.normalize();
+    const camPos = target.clone().add(out.multiplyScalar(480)).add(new THREE.Vector3(0, 65, 0));
+    animateCamera(camPos, target);
+  }
+  requestRender();
+}
+
+function selectAnatomy(layerKey, part, fly = false) {
+  clearIsolation();
+  clearHighlights();
+  const type = layerKey === 'bone' ? 'bone' : 'muscle';
+  state.selected = { type, layerKey, part };
+
+  // Ensure the clicked/searched layer & part are visible
+  if (layerKey === 'muscle_l1' || layerKey === 'muscle_l2' || layerKey === 'muscle_l3') {
+    const d = Number(layerKey.slice(-1));
+    document.getElementById('chk-muscle').checked = true;
+    state.muscleDepth[d] = true;
+    document.getElementById(`chk-muscle-l${d}`).checked = true;
+    syncMuscleVisibility();
+  } else if (layerKey === 'muscle_fascia') {
+    document.getElementById('chk-muscle').checked = true;
+    state.muscleDepth.fascia = true;
+    document.getElementById('chk-show-fascia').checked = true;
+    syncMuscleVisibility();
+  } else if (layerKey === 'bone' && !layers.bone.mesh.visible) {
+    document.getElementById('chk-bone').checked = true;
+    layers.bone.mesh.visible = true;
+  }
+  // If this specific part was individually hidden, unhide it when explicitly jumped to
+  const tok = `${layerKey}:${part.id}`;
+  if (state.hiddenParts.has(tok) && layers[layerKey]?.hiddenMask) {
+    state.hiddenParts.delete(tok);
+    layers[layerKey].hiddenMask.data[part.id * 4] = 0;
+    layers[layerKey].hiddenMask.tex.needsUpdate = true;
+    updateHiddenCountUI();
+  }
+
+  layers[layerKey].uniforms.uSelectId.value = part.id;
+  updateAcupointInstances();
+  renderAnatomyInspector(layerKey, part);
+  document.getElementById('btn-clear-selection').classList.remove('hidden');
+
+  if (fly) {
+    const centers = type === 'bone' ? proxData.bone_centers : proxData.muscle_centers;
+    const c = centers[part.name];
+    if (c) {
+      const [wx, wy, wz] = warpFemaleJS(c[0], c[1], c[2], state.femaleT, false);
+      const target = new THREE.Vector3(wx, wy, wz);
+      const out = new THREE.Vector3(wx * 0.85, 0, wz);
+      if (out.lengthSq() < 100) out.set(0, 0, 1);
+      out.normalize();
+      const camPos = target.clone().add(out.multiplyScalar(560)).add(new THREE.Vector3(0, 60, 0));
+      animateCamera(camPos, target);
+    }
+  }
+  requestRender();
+}
+
+function clearSelection() {
+  state.selected = null;
+  clearIsolation();
+  clearHighlights();
+  updateAcupointInstances();
+  document.getElementById('inspector-empty').classList.remove('hidden');
+  document.getElementById('inspector-content').classList.add('hidden');
+  document.getElementById('btn-clear-selection').classList.add('hidden');
+  document.getElementById('selected-pin').classList.add('hidden');
+  closeMobileSheet();
+  requestRender();
+}
+
+function toggleIsolateSelected() {
+  if (!state.selected || state.selected.type === 'point') return;
+  const { layerKey, part } = state.selected;
+  if (state.isolated && state.isolated.layerKey === layerKey && state.isolated.partId === part.id) {
+    clearIsolation();
+  } else {
+    clearIsolation();
+    state.isolated = { layerKey, partId: part.id };
+    // Hide sibling muscle layers so the isolated muscle truly stands alone!
+    if (layerKey !== 'bone') {
+      for (const k of MUSCLE_ALL_KEYS) {
+        if (layers[k]) layers[k].mesh.visible = k === layerKey;
+      }
+    }
+    layers[layerKey].uniforms.uIsolateId.value = part.id;
+  }
+  renderAnatomyInspector(layerKey, part);
+  requestRender();
+}
+
+function renderPointInspector(pt) {
+  const pInfo = twDict.points[pt.code] || { zh: pt.name_zh, pinyin: pt.name_pinyin };
+  const mInfo = twDict.meridians[pt.meridian] || { zh: pt.meridian, color: '#38bdf8' };
+  const nearbyMuscles = proxData.point_muscles[pt.id] || [];
+  const boneBase = pt.nearest_bone ? stripSide(pt.nearest_bone) : '';
+  const boneZh = boneBase ? (twDict.bones[boneBase] || boneBase) : '無資料';
+  const boneSide = pt.nearest_bone ? getSideLabel(pt.nearest_bone) : '';
+
+  // Find prev / next along same meridian & side
+  const merPts = (pointsByMeridian.get(pt.meridian) || []).filter((x) => x.side === pt.side);
+  const curIdx = merPts.findIndex((x) => x.id === pt.id);
+  const prevPt = curIdx > 0 ? merPts[curIdx - 1] : null;
+  const nextPt = curIdx >= 0 && curIdx < merPts.length - 1 ? merPts[curIdx + 1] : null;
+
+  const isFemale = state.gender === 'female';
+
+  let html = `
+    <div class="insp-header">
+      <div class="insp-badges">
+        <span class="tag" style="background:${mInfo.color}28;color:${mInfo.color}">${mInfo.zh}</span>
+        <span class="tag">${pt.code}</span>
+        <span class="tag">${getSideCodeLabel(pt.side)}</span>
+        ${pInfo.tag ? `<span class="tag" style="background:rgba(52,211,153,0.18);color:#6ee7b7">${pInfo.tag}</span>` : ''}
+        ${pInfo.extra ? `<span class="tag" style="background:rgba(52,211,153,0.2);color:#6ee7b7">經外奇穴 / 國標督脈</span>` : ''}
+      </div>
+      <div class="insp-title">${pInfo.zh}</div>
+      <div class="insp-sub">${pInfo.pinyin} ・ ${mInfo.clock || ''}</div>
+      <div class="insp-actions">
+        <button class="act-btn primary" id="btn-only-this-mer">只看${mInfo.short}</button>
+        ${prevPt ? `<button class="act-btn" id="btn-prev-pt">← ${twDict.points[prevPt.code]?.zh || prevPt.code}</button>` : ''}
+        ${nextPt ? `<button class="act-btn" id="btn-next-pt">${twDict.points[nextPt.code]?.zh || nextPt.code} →</button>` : ''}
+      </div>
+    </div>
+  `;
+
+  if (pInfo.tip) {
+    html += `
+      <div class="insp-box">
+        <h4>✋ 新手白話取穴技巧</h4>
+        <p>${pInfo.tip}</p>
+      </div>
+    `;
+  }
+
+  if (pInfo.female_note) {
+    html += `
+      <div class="insp-box ${pInfo.pregnancy_caution ? 'warn-box' : 'female-box'}">
+        <h4>${isFemale ? '♀ 女性定位與安全重點（已啟用女性模式）' : '♀ 女性取穴差異備註'}</h4>
+        <p>${pInfo.female_note}</p>
+      </div>
+    `;
+  }
+
+  // Underlying Muscles (hover to highlight, click to focus!)
+  html += `<div class="insp-box"><h4>💪 正下方／鄰近肌肉（滑過即亮、點擊可單獨標註）</h4><div class="struct-list">`;
+  if (nearbyMuscles.length === 0) {
+    html += `<p style="color:var(--text-sub)">此處主要為骨面或表淺結締組織。</p>`;
+  } else {
+    nearbyMuscles.forEach((m, idx) => {
+      const mBase = stripSide(m.name);
+      const mMeta = twDict.muscles[mBase];
+      const mZh = mMeta?.zh || mBase;
+      const mSide = getSideLabel(m.name);
+      const depthTxt = mMeta?.depth ? `・${DEPTH_LABELS[mMeta.depth]}` : '';
+      const badge = idx === 0 ? '★ 最近' : '';
+      html += `
+        <button class="struct-btn" data-jump-muscle="${encodeURIComponent(m.name)}">
+          <div>
+            <span class="s-name">${mZh}（${mSide}） ${badge}</span>
+            <span class="s-en">${mBase}${depthTxt}</span>
+          </div>
+          <span class="s-dist">${m.dist_mm} mm</span>
+        </button>
+      `;
+    });
+  }
+  html += `</div></div>`;
+
+  // Nearest Bone (clickable!)
+  html += `
+    <div class="insp-box">
+      <h4>🦴 最近骨性標誌（摸骨對照）</h4>
+      <div class="struct-list">
+        <button class="struct-btn" data-jump-bone="${encodeURIComponent(pt.nearest_bone || '')}">
+          <div>
+            <span class="s-name">${boneZh}（${boneSide}）</span>
+            <span class="s-en">${boneBase}</span>
+          </div>
+          <span class="s-dist">${pt.bone_distance_mm ?? '-'} mm</span>
+        </button>
+      </div>
+    </div>
+  `;
+
+  html += `
+    <div class="insp-box">
+      <h4>📐 3D 空間座標（Acu361 標準毫米系）</h4>
+      <div class="coord-grid">
+        <div class="coord-cell"><span>X（左正）</span><strong>${pt.pos[0]}</strong></div>
+        <div class="coord-cell"><span>Y（高度）</span><strong>${pt.pos[1]}</strong></div>
+        <div class="coord-cell"><span>Z（前正）</span><strong>${pt.pos[2]}</strong></div>
+      </div>
+    </div>
+  `;
+
+  const box = document.getElementById('inspector-content');
+  box.innerHTML = html;
+  document.getElementById('inspector-empty').classList.add('hidden');
+  box.classList.remove('hidden');
+  openMobileSheet();
+  closeMobileDrawer();
+
+  box.querySelector('#btn-only-this-mer')?.addEventListener('click', () => {
+    isolateMeridian(pt.meridian);
+  });
+  box.querySelector('#btn-prev-pt')?.addEventListener('click', () => selectPoint(prevPt, true));
+  box.querySelector('#btn-next-pt')?.addEventListener('click', () => selectPoint(nextPt, true));
+  box.querySelectorAll('[data-jump-muscle]').forEach((btn) => {
+    const mName = decodeURIComponent(btn.dataset.jumpMuscle);
+    btn.addEventListener('mouseenter', () => {
+      const entry = findMuscleEntry(mName);
+      if (entry) {
+        setHoverHighlight({ type: 'muscle', layerKey: entry.layerKey, part: entry.part });
+      }
+    });
+    btn.addEventListener('mouseleave', () => setHoverHighlight(null));
+    btn.addEventListener('click', () => {
+      const entry = findMuscleEntry(mName);
+      if (entry) selectAnatomy(entry.layerKey, entry.part, true);
+    });
+  });
+  box.querySelectorAll('[data-jump-bone]').forEach((btn) => {
+    const bName = decodeURIComponent(btn.dataset.jumpBone);
+    btn.addEventListener('mouseenter', () => {
+      const id = layers.bone?.nameToId.get(bName);
+      if (id !== undefined) {
+        setHoverHighlight({ type: 'bone', layerKey: 'bone', part: layers.bone.parts[id] });
+      }
+    });
+    btn.addEventListener('mouseleave', () => setHoverHighlight(null));
+    btn.addEventListener('click', () => {
+      const id = layers.bone?.nameToId.get(bName);
+      if (id !== undefined) selectAnatomy('bone', layers.bone.parts[id], true);
+    });
+  });
+}
+
+function renderAnatomyInspector(layerKey, part) {
+  const isBone = layerKey === 'bone';
+  const catLabelMap = {
+    muscle: '骨骼肌',
+    tendon: '肌腱／腱膜',
+    fascia: '筋膜',
+    bursa: '滑囊',
+    sheath: '腱鞘／支持帶',
+    bone: '骨骼',
+  };
+  const isIso = state.isolated && state.isolated.layerKey === layerKey && state.isolated.partId === part.id;
+  const nearPts = isBone
+    ? allPoints
+        .filter((p) => p.nearest_bone === part.name)
+        .sort((a, b) => a.bone_distance_mm - b.bone_distance_mm)
+        .slice(0, 12)
+        .map((p) => ({ id: p.id, code: p.code, dist_mm: p.bone_distance_mm }))
+    : (proxData.muscle_to_points[part.name] || []);
+
+  // Opposite side quick switch
+  let oppName = null;
+  if (part.name.endsWith('.l')) oppName = part.name.slice(0, -2) + '.r';
+  else if (part.name.endsWith('.r')) oppName = part.name.slice(0, -2) + '.l';
+  const oppId = oppName ? layers[layerKey]?.nameToId.get(oppName) : undefined;
+
+  let html = `
+    <div class="insp-header">
+      <div class="insp-badges">
+        <span class="tag ${isBone ? 'tag-bone' : 'tag-muscle'}">${catLabelMap[part.cat] || '解剖結構'}</span>
+        ${!isBone && part.depth ? `<span class="tag" style="background:rgba(245,158,11,0.18);color:#fde68a">${DEPTH_LABELS[part.depth]}</span>` : ''}
+        <span class="tag">${part.side}</span>
+      </div>
+      <div class="insp-title">${part.zh}</div>
+      <div class="insp-sub">${part.base}</div>
+      <div class="insp-actions">
+        <button class="act-btn ${isIso ? 'active' : 'primary'}" id="btn-isolate-part">
+          ${isIso ? '✓ 恢復顯示全部' : '🎯 單獨隔離這塊' + (isBone ? '骨骼' : '肌肉')}
+        </button>
+        <button class="act-btn" id="btn-hide-part" title="暫時剝除這塊結構以觀察底下的深層構造">
+          🙈 隱藏這塊${isBone ? '骨骼' : '肌肉'}（露出下方）
+        </button>
+        ${oppId !== undefined ? `<button class="act-btn" id="btn-opp-part">切換至${part.side === '左側' ? '右側' : '左側'}</button>` : ''}
+      </div>
+    </div>
+  `;
+
+  html += `
+    <div class="insp-box">
+      <h4>📍 位於此${isBone ? '骨骼' : '肌肉'}上方／鄰近的穴道（點擊跳轉）</h4>
+      <div class="struct-list">
+  `;
+  if (nearPts.length === 0) {
+    html += `<p style="color:var(--text-sub)">此深層結構表面 30 mm 內無直接對應體表經穴。</p>`;
+  } else {
+    for (const item of nearPts) {
+      const pObj = pointById.get(item.id);
+      if (!pObj) continue;
+      const pTw = twDict.points[pObj.code];
+      const mTw = twDict.meridians[pObj.meridian];
+      html += `
+        <button class="struct-btn" data-jump-point="${pObj.id}">
+          <div>
+            <span class="s-name">${pTw?.zh || pObj.name_zh}（${pObj.code}）</span>
+            <span class="s-en" style="color:${mTw?.color || '#94a3b8'}">${mTw?.zh || pObj.meridian} ・ ${getSideCodeLabel(pObj.side)}</span>
+          </div>
+          <span class="s-dist">${item.dist_mm} mm</span>
+        </button>
+      `;
+    }
+  }
+  html += `</div></div>`;
+
+  const box = document.getElementById('inspector-content');
+  box.innerHTML = html;
+  document.getElementById('inspector-empty').classList.add('hidden');
+  box.classList.remove('hidden');
+  openMobileSheet();
+  closeMobileDrawer();
+
+  box.querySelector('#btn-isolate-part')?.addEventListener('click', toggleIsolateSelected);
+  box.querySelector('#btn-hide-part')?.addEventListener('click', () => hideAnatomyPart(layerKey, part.id));
+  if (oppId !== undefined) {
+    box.querySelector('#btn-opp-part')?.addEventListener('click', () => {
+      selectAnatomy(layerKey, layers[layerKey].parts[oppId], true);
+    });
+  }
+  box.querySelectorAll('[data-jump-point]').forEach((btn) => {
+    const pt = pointById.get(btn.dataset.jumpPoint);
+    btn.addEventListener('mouseenter', () => {
+      if (pt) setHoverHighlight({ type: 'point', point: pt });
+    });
+    btn.addEventListener('mouseleave', () => setHoverHighlight(null));
+    btn.addEventListener('click', () => {
+      if (pt) selectPoint(pt, true);
+    });
+  });
+}
+
+// ============================================================================
+// 9. Camera Presets & Smooth Glide Animation
+// ============================================================================
+const CAM_PRESETS = {
+  full:  { pos: [0, 900, 3020],   tgt: [0, 860, 0] },
+  front: { pos: [0, 1080, 1950],  tgt: [0, 1020, 0] },
+  back:  { pos: [0, 1080, -1950], tgt: [0, 1020, 0] },
+  head:  { pos: [260, 1600, 620], tgt: [0, 1550, 0] },
+  chest: { pos: [0, 1180, 920],   tgt: [0, 1130, 30] },
+  arm:   { pos: [720, 1160, 760], tgt: [210, 1110, 0] },
+  leg:   { pos: [220, 480, 1280], tgt: [0, 460, 0] },
+};
+
+function animateCamera(toPos, toTgt, duration = 420) {
+  state.camAnim = {
+    startTime: performance.now(),
+    duration,
+    fromPos: camera.position.clone(),
+    toPos: toPos instanceof THREE.Vector3 ? toPos : new THREE.Vector3(...toPos),
+    fromTgt: controls.target.clone(),
+    toTgt: toTgt instanceof THREE.Vector3 ? toTgt : new THREE.Vector3(...toTgt),
+  };
+  requestRender();
+}
+
+// ============================================================================
+// 10. UI Population (Meridians, Beginner 25, Rulers, Unified Search)
+// ============================================================================
+function buildLeftPanels() {
+  // 14 Meridians grouped
+  const merList = document.getElementById('meridian-list');
+  const groups = ['手三陰', '手三陽', '足三陽', '足三陰', '任督二脈'];
+  merList.innerHTML = '';
+  for (const grp of groups) {
+    const h = document.createElement('div');
+    h.className = 'mer-group-title';
+    h.textContent = grp;
+    merList.appendChild(h);
+
+    for (const [code, info] of Object.entries(twDict.meridians)) {
+      if (info.group !== grp) continue;
+      const row = document.createElement('div');
+      row.className = 'mer-item';
+      row.innerHTML = `
+        <label>
+          <input type="checkbox" data-mer="${code}" checked />
+          <span class="dot" style="background:${info.color}"></span>
+          <div>
+            <span class="mer-name">${info.zh}</span>
+            <span class="mer-meta">${code} ・ ${info.count} 穴 ・ ${info.clock}</span>
+          </div>
+        </label>
+        <button class="only-btn" data-only="${code}">單看</button>
+      `;
+      row.querySelector('input').addEventListener('change', (e) => {
+        if (e.target.checked) state.visibleMeridians.add(code);
+        else state.visibleMeridians.delete(code);
+        updateMeridianVisibility();
+        updateAcupointInstances();
+      });
+      row.querySelector('[data-only]').addEventListener('click', () => isolateMeridian(code));
+      merList.appendChild(row);
+    }
+  }
+
+  // Beginner 25 acupoints
+  const begList = document.getElementById('beginner-list');
+  begList.innerHTML = '';
+  for (const [code, info] of Object.entries(twDict.points)) {
+    if (!info.tip) continue;
+    const btn = document.createElement('button');
+    btn.className = 'beg-btn';
+    btn.innerHTML = `
+      <div class="beg-top">
+        <span class="beg-name">${info.zh}</span>
+        <span class="beg-code">${code}</span>
+      </div>
+      <div class="beg-tag">${info.tag || ''}</div>
+    `;
+    btn.addEventListener('click', () => {
+      const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);
+      if (pt) selectPoint(pt, true);
+    });
+    begList.appendChild(btn);
+  }
+
+  // 27 B-cun Rulers
+  const rulerList = document.getElementById('ruler-list');
+  rulerList.innerHTML = '';
+  const regions = [...new Set(rulersRaw.rulers.map((r) => twDict.rulers[r.id]?.region || r.region_zh))];
+  for (const reg of regions) {
+    const h = document.createElement('div');
+    h.className = 'mer-group-title';
+    h.textContent = reg;
+    rulerList.appendChild(h);
+
+    for (const r of rulersRaw.rulers) {
+      const rTw = twDict.rulers[r.id];
+      if ((rTw?.region || r.region_zh) !== reg) continue;
+      // Skip duplicate _R entries visually if _L exists, or show side nicely
+      const sideSuffix = r.id.endsWith('_L') ? '（左）' : r.id.endsWith('_R') ? '（右）' : '';
+      const div = document.createElement('div');
+      div.className = 'ruler-item';
+      div.innerHTML = `
+        <label>
+          <input type="checkbox" data-ruler="${r.id}" />
+          <span>${rTw?.label || r.label_zh}${sideSuffix}</span>
+          <span class="ruler-cun">${r.cun} 寸</span>
+        </label>
+        ${rTw?.note_female ? `<div class="ruler-note" style="color:#f9a8d4">${rTw.note_female}</div>` : ''}
+      `;
+      div.querySelector('input').addEventListener('change', (e) => {
+        if (e.target.checked) state.activeRulers.add(r.id);
+        else state.activeRulers.delete(r.id);
+        rebuildActiveRulers();
+      });
+      rulerList.appendChild(div);
+    }
+  }
+}
+
+function syncMeridianCheckboxes() {
+  document.querySelectorAll('#meridian-list input[data-mer]').forEach((cb) => {
+    cb.checked = state.visibleMeridians.has(cb.dataset.mer);
+  });
+}
+
+function isolateMeridian(code) {
+  state.showMeridians = true;
+  state.showPoints = true;
+  document.getElementById('chk-meridians').checked = true;
+  document.getElementById('chk-points').checked = true;
+  state.visibleMeridians.clear();
+  state.visibleMeridians.add(code);
+  syncMeridianCheckboxes();
+  updateMeridianVisibility();
+  updateAcupointInstances();
+}
+
+function setupSearch() {
+  const input = document.getElementById('search-input');
+  const clearBtn = document.getElementById('search-clear');
+  const resultsEl = document.getElementById('search-results');
+
+  const runSearch = () => {
+    const q = input.value.trim().toLowerCase();
+    clearBtn.classList.toggle('hidden', !q);
+    if (!q) {
+      resultsEl.classList.add('hidden');
+      return;
+    }
+
+    const hits = [];
+
+    // 1. Meridians
+    for (const [code, m] of Object.entries(twDict.meridians)) {
+      if (m.zh.includes(q) || m.short.includes(q) || code.toLowerCase() === q) {
+        hits.push({
+          type: 'meridian',
+          title: m.zh,
+          sub: `${code} ・ 共 ${m.count} 穴 ・ 只顯示此經絡`,
+          badge: '經絡',
+          badgeClass: 'badge-meridian',
+          action: () => isolateMeridian(code),
+        });
+      }
+    }
+
+    // 2. Acupoints
+    for (const [code, info] of Object.entries(twDict.points)) {
+      if (
+        info.zh.toLowerCase().includes(q) ||
+        code.toLowerCase().includes(q) ||
+        info.pinyin.toLowerCase().includes(q)
+      ) {
+        const m = twDict.meridians[info.meridian];
+        hits.push({
+          type: 'point',
+          title: `${info.zh}（${code}）`,
+          sub: `${m?.zh || info.meridian} ・ ${info.pinyin}`,
+          badge: '穴位',
+          badgeClass: 'badge-point',
+          action: () => {
+            const pt = pointById.get(`${code}_L`) || pointById.get(`${code}_M`);
+            if (pt) selectPoint(pt, true);
+          },
+        });
+      }
+    }
+
+    // 3. Muscles (across all 3 depth layers + fascia)
+    const seenM = new Set();
+    for (const lyrKey of MUSCLE_ALL_KEYS) {
+      const lyr = layers[lyrKey];
+      if (!lyr) continue;
+      for (const p of lyr.parts) {
+        if (seenM.has(p.base)) continue;
+        if (p.zh.toLowerCase().includes(q) || p.base.toLowerCase().includes(q)) {
+          seenM.add(p.base);
+          const dLbl = p.depth ? `・${DEPTH_LABELS[p.depth]}` : '';
+          hits.push({
+            type: 'muscle',
+            title: p.zh,
+            sub: `${p.base}（${p.side}${dLbl}）`,
+            badge: '肌肉',
+            badgeClass: 'badge-muscle',
+            action: () => selectAnatomy(lyrKey, p, true),
+          });
+        }
+      }
+    }
+
+    // 4. Bones
+    const seenB = new Set();
+    if (layers.bone) {
+      for (const p of layers.bone.parts) {
+        if (seenB.has(p.base)) continue;
+        if (p.zh.toLowerCase().includes(q) || p.base.toLowerCase().includes(q)) {
+          seenB.add(p.base);
+          hits.push({
+            type: 'bone',
+            title: p.zh,
+            sub: `${p.base}（${p.side}）`,
+            badge: '骨骼',
+            badgeClass: 'badge-bone',
+            action: () => selectAnatomy('bone', p, true),
+          });
+        }
+      }
+    }
+
+    const top = hits.slice(0, 28);
+    if (top.length === 0) {
+      resultsEl.innerHTML = `<div class="search-item"><span class="search-item-sub">找不到符合「${input.value}」的穴位、肌肉或骨骼</span></div>`;
+    } else {
+      resultsEl.innerHTML = '';
+      for (const item of top) {
+        const div = document.createElement('div');
+        div.className = 'search-item';
+        div.innerHTML = `
+          <div class="search-item-main">
+            <span class="search-item-title">${item.title}</span>
+            <span class="search-item-sub">${item.sub}</span>
+          </div>
+          <span class="search-badge ${item.badgeClass}">${item.badge}</span>
+        `;
+        div.addEventListener('click', () => {
+          item.action();
+          resultsEl.classList.add('hidden');
+        });
+        resultsEl.appendChild(div);
+      }
+    }
+    resultsEl.classList.remove('hidden');
+  };
+
+  input.addEventListener('input', runSearch);
+  input.addEventListener('focus', () => { if (input.value.trim()) runSearch(); });
+  clearBtn.addEventListener('click', () => {
+    input.value = '';
+    clearBtn.classList.add('hidden');
+    resultsEl.classList.add('hidden');
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.search-box')) resultsEl.classList.add('hidden');
+  });
+}
+
+// ============================================================================
+// 11. Pointer Hover Tooltip & Click Interaction
+// ============================================================================
+const tooltipEl = document.getElementById('hover-tooltip');
+const pinEl = document.getElementById('selected-pin');
+
+function hideTooltip() {
+  tooltipEl.classList.add('hidden');
+}
+
+function showTooltip(hit, clientX, clientY) {
+  const rect = container.getBoundingClientRect();
+  let main = '', sub = '';
+  if (hit.type === 'point') {
+    const pTw = twDict.points[hit.point.code];
+    const mTw = twDict.meridians[hit.point.meridian];
+    main = `${pTw?.zh || hit.point.name_zh}（${hit.point.code}）`;
+    sub = `${mTw?.zh || ''} ・ ${getSideCodeLabel(hit.point.side)}`;
+  } else if (hit.type === 'muscle') {
+    const dLbl = hit.part.depth ? ` ・ ${DEPTH_LABELS[hit.part.depth]}` : '';
+    main = `💪 ${hit.part.zh}（${hit.part.side}）`;
+    sub = `${hit.part.base}${dLbl}`;
+  } else if (hit.type === 'bone') {
+    main = `🦴 ${hit.part.zh}（${hit.part.side}）`;
+    sub = hit.part.base;
+  }
+  tooltipEl.innerHTML = `<strong>${main}</strong><span class="tt-sub">${sub}</span>`;
+  tooltipEl.style.left = `${Math.min(rect.width - 220, clientX - rect.left + 14)}px`;
+  tooltipEl.style.top = `${Math.max(10, clientY - rect.top - 12)}px`;
+  tooltipEl.classList.remove('hidden');
+}
+
+let pointerDownPos = null;
+let hoverTimer = null;
+
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  pointerDownPos = { x: e.clientX, y: e.clientY };
+});
+
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!pointerDownPos) return;
+  const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+  pointerDownPos = null;
+  const maxTapMove = e.pointerType === 'touch' ? 12 : 5;
+  if (dist > maxTapMove) return; // Was a drag, not a tap/click
+
+  const hit = pickAtPointer(e.clientX, e.clientY);
+  if (!hit) return;
+  if (hit.type === 'point') {
+    selectPoint(hit.point, false);
+  } else {
+    selectAnatomy(hit.layerKey, hit.part, false);
+  }
+});
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (state.isDragging || e.pointerType === 'touch') return;
+  const cx = e.clientX;
+  const cy = e.clientY;
+  if (hoverTimer) clearTimeout(hoverTimer);
+  hoverTimer = setTimeout(() => {
+    if (state.isDragging) return;
+    const hit = pickAtPointer(cx, cy);
+    setHoverHighlight(hit);
+    if (hit) {
+      renderer.domElement.style.cursor = 'pointer';
+      showTooltip(hit, cx, cy);
+    } else {
+      renderer.domElement.style.cursor = 'grab';
+      hideTooltip();
+    }
+  }, 30);
+});
+
+renderer.domElement.addEventListener('pointerleave', () => {
+  if (hoverTimer) clearTimeout(hoverTimer);
+  hideTooltip();
+  setHoverHighlight(null);
+});
+
+function updateSelectedPin() {
+  if (!state.showLabels || !state.selected) {
+    pinEl.classList.add('hidden');
+    return;
+  }
+  let pos3 = null;
+  let text = '';
+  if (state.selected.type === 'point') {
+    const p = state.selected.point;
+    pos3 = warpFemaleJS(p.pos[0], p.pos[1], p.pos[2], state.femaleT, false);
+    text = `${twDict.points[p.code]?.zh || p.name_zh} (${p.code})`;
+  } else {
+    const centers = state.selected.type === 'bone' ? proxData.bone_centers : proxData.muscle_centers;
+    const c = centers[state.selected.part.name];
+    if (c) pos3 = warpFemaleJS(c[0], c[1], c[2], state.femaleT, false);
+    text = `${state.selected.part.zh}（${state.selected.part.side}）`;
+  }
+  if (!pos3) {
+    pinEl.classList.add('hidden');
+    return;
+  }
+  projVec.set(pos3[0], pos3[1], pos3[2]).project(camera);
+  if (projVec.z < -1 || projVec.z > 1) {
+    pinEl.classList.add('hidden');
+    return;
+  }
+  const w = container.clientWidth;
+  const h = container.clientHeight;
+  pinEl.textContent = text;
+  pinEl.style.left = `${(projVec.x * 0.5 + 0.5) * w}px`;
+  pinEl.style.top = `${(-projVec.y * 0.5 + 0.5) * h}px`;
+  pinEl.classList.remove('hidden');
+}
+
+// ============================================================================
+// 12. Wire All Controls & Gender Switch
+// ============================================================================
+function setGender(gender) {
+  state.gender = gender;
+  state.femaleTarget = gender === 'female' ? 1.0 : 0.0;
+  document.getElementById('btn-gender-male').classList.toggle('active', gender === 'male');
+  document.getElementById('btn-gender-female').classList.toggle('active', gender === 'female');
+  document.getElementById('female-banner').classList.toggle('hidden', gender !== 'female');
+
+  // Auto-enable female chest guides in female mode
+  state.showFemaleGuides = gender === 'female';
+  document.getElementById('chk-female-guides').checked = state.showFemaleGuides;
+  femaleGuideGroup.visible = state.showFemaleGuides;
+
+  // Refresh inspector if an acupoint is currently selected (shows female notes prominently!)
+  if (state.selected?.type === 'point') {
+    renderPointInspector(state.selected.point);
+  }
+  requestRender();
+}
+
+function wireUIEvents() {
+  // Left panel collapse (desktop) / slide-over drawer (mobile)
+  document.getElementById('btn-toggle-left').addEventListener('click', () => {
+    if (isMobileViewport()) {
+      const lp = document.getElementById('left-panel');
+      if (lp.classList.contains('mobile-open')) closeMobileDrawer();
+      else openMobileDrawer();
+    } else {
+      document.getElementById('left-panel').classList.toggle('collapsed');
+      setTimeout(onResize, 220);
+    }
+  });
+  document.getElementById('btn-close-left').addEventListener('click', closeMobileDrawer);
+  document.getElementById('drawer-backdrop').addEventListener('click', closeMobileDrawer);
+  document.getElementById('btn-close-right').addEventListener('click', closeMobileSheet);
+
+  // Detect LINE in-app browser and show gentle hint
+  if (/Line\//i.test(navigator.userAgent)) {
+    document.getElementById('line-banner')?.classList.remove('hidden');
+  }
+  document.getElementById('btn-close-line-banner')?.addEventListener('click', () => {
+    document.getElementById('line-banner')?.classList.add('hidden');
+  });
+
+  // Gender switch
+  document.getElementById('btn-gender-male').addEventListener('click', () => setGender('male'));
+  document.getElementById('btn-gender-female').addEventListener('click', () => setGender('female'));
+
+  // Camera presets
+  document.querySelectorAll('.cam-presets .chip-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = CAM_PRESETS[btn.dataset.cam];
+      if (p) animateCamera(p.pos, p.tgt);
+    });
+  });
+
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-content').forEach((c) => c.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+    });
+  });
+
+  // Skin controls
+  document.getElementById('chk-skin').addEventListener('change', (e) => {
+    if (skinMesh) skinMesh.visible = e.target.checked;
+    requestRender();
+  });
+  document.getElementById('skin-opacity').addEventListener('input', (e) => {
+    const val = Number(e.target.value);
+    state.skinOpacity = val / 100;
+    document.getElementById('skin-opacity-val').textContent = `${val}%`;
+    if (skinMesh) {
+      skinMesh.material.opacity = state.skinOpacity;
+      skinMesh.material.depthWrite = state.skinOpacity > 0.92;
+      skinMesh.visible = val > 0 && document.getElementById('chk-skin').checked;
+    }
+    requestRender();
+  });
+
+  // Muscle master + 3 depth layer toggles + fascia
+  document.getElementById('chk-muscle').addEventListener('change', syncMuscleVisibility);
+  for (const d of [1, 2, 3]) {
+    document.getElementById(`chk-muscle-l${d}`).addEventListener('change', (e) => {
+      state.muscleDepth[d] = e.target.checked;
+      if (e.target.checked) document.getElementById('chk-muscle').checked = true;
+      syncMuscleVisibility();
+    });
+  }
+  document.getElementById('chk-show-fascia').addEventListener('change', (e) => {
+    state.muscleDepth.fascia = e.target.checked;
+    if (e.target.checked) document.getElementById('chk-muscle').checked = true;
+    syncMuscleVisibility();
+  });
+  document.querySelectorAll('.depth-btn').forEach((btn) => {
+    btn.addEventListener('click', () => applyMuscleDepthPreset(btn.dataset.depthPreset));
+  });
+
+  // Bone toggle
+  document.getElementById('chk-bone').addEventListener('change', (e) => {
+    if (layers.bone) layers.bone.mesh.visible = e.target.checked;
+    updatePerfBadge();
+    requestRender();
+  });
+
+  // Optional lazy-loaded layers
+  for (const key of ['organ', 'ligament', 'vessel', 'nerve']) {
+    document.getElementById(`chk-${key}`).addEventListener('change', (e) => {
+      if (e.target.checked) {
+        loadOptionalLayer(key);
+      } else if (layers[key]) {
+        layers[key].mesh.visible = false;
+        updatePerfBadge();
+        requestRender();
+      }
+    });
+  }
+
+  // Overlay toggles
+  document.getElementById('chk-points').addEventListener('change', (e) => {
+    state.showPoints = e.target.checked;
+    updateAcupointInstances();
+  });
+  document.getElementById('chk-meridians').addEventListener('change', (e) => {
+    state.showMeridians = e.target.checked;
+    updateMeridianVisibility();
+  });
+  document.getElementById('chk-side-both').addEventListener('change', (e) => {
+    state.showBothSides = e.target.checked;
+    updateMeridianVisibility();
+    updateAcupointInstances();
+    rebuildActiveRulers();
+  });
+  document.getElementById('chk-female-guides').addEventListener('change', (e) => {
+    state.showFemaleGuides = e.target.checked;
+    femaleGuideGroup.visible = state.showFemaleGuides;
+    requestRender();
+  });
+  document.getElementById('chk-labels').addEventListener('change', (e) => {
+    state.showLabels = e.target.checked;
+    updateSelectedPin();
+  });
+
+  // Meridian quick buttons
+  document.getElementById('btn-mer-all').addEventListener('click', () => {
+    Object.keys(twDict.meridians).forEach((k) => state.visibleMeridians.add(k));
+    syncMeridianCheckboxes();
+    updateMeridianVisibility();
+    updateAcupointInstances();
+  });
+  document.getElementById('btn-mer-none').addEventListener('click', () => {
+    state.visibleMeridians.clear();
+    syncMeridianCheckboxes();
+    updateMeridianVisibility();
+    updateAcupointInstances();
+  });
+  document.getElementById('btn-mer-rendu').addEventListener('click', () => {
+    state.visibleMeridians = new Set(['GV', 'CV']);
+    syncMeridianCheckboxes();
+    updateMeridianVisibility();
+    updateAcupointInstances();
+  });
+
+  // Rulers clear
+  document.getElementById('btn-rulers-clear').addEventListener('click', () => {
+    state.activeRulers.clear();
+    document.querySelectorAll('#ruler-list input[type="checkbox"]').forEach((c) => (c.checked = false));
+    rebuildActiveRulers();
+  });
+
+  // Bottom Quick Modes
+  document.getElementById('btn-clear-selection').addEventListener('click', clearSelection);
+  document.getElementById('btn-restore-hidden').addEventListener('click', restoreAllHiddenParts);
+  document.getElementById('btn-peel-cycle').addEventListener('click', () => {
+    if (state.muscleDepth[1]) applyMuscleDepthPreset('peel1');
+    else if (state.muscleDepth[2]) applyMuscleDepthPreset('deep');
+    else applyMuscleDepthPreset('all');
+  });
+  document.getElementById('btn-xray-toggle').addEventListener('click', () => {
+    document.getElementById('chk-skin').checked = true;
+    document.getElementById('skin-opacity').value = 20;
+    document.getElementById('skin-opacity').dispatchEvent(new Event('input'));
+    document.getElementById('chk-muscle').checked = true;
+    document.getElementById('chk-bone').checked = true;
+    syncMuscleVisibility();
+    if (layers.bone) layers.bone.mesh.visible = true;
+    requestRender();
+  });
+  document.getElementById('btn-muscle-only').addEventListener('click', () => {
+    document.getElementById('chk-skin').checked = false;
+    if (skinMesh) skinMesh.visible = false;
+    document.getElementById('chk-muscle').checked = true;
+    state.muscleDepth.fascia = false;
+    document.getElementById('chk-show-fascia').checked = false;
+    syncMuscleVisibility();
+    if (layers.bone) layers.bone.mesh.visible = true;
+    document.getElementById('chk-bone').checked = true;
+    requestRender();
+  });
+}
+
+// ============================================================================
+// 13. Render Loop & Performance Monitoring
+// ============================================================================
+function updatePerfBadge() {
+  const calls = renderer.info.render.calls;
+  const tris = Math.round(renderer.info.render.triangles / 1000);
+  document.getElementById('perf-badge').textContent = `⚡ ${calls} 批次繪製 ・ ${tris}K 面`;
+}
+
+function onResize() {
+  const w = container.clientWidth;
+  const h = container.clientHeight;
+  if (!w || !h) return;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  requestRender();
+}
+window.addEventListener('resize', onResize);
+
+let lastRenderCalls = -1;
+
+function animate(now) {
+  requestAnimationFrame(animate);
+
+  // Smooth female morph animation
+  if (Math.abs(state.femaleT - state.femaleTarget) > 0.001) {
+    state.femaleT += (state.femaleTarget - state.femaleT) * 0.16;
+    if (Math.abs(state.femaleT - state.femaleTarget) <= 0.002) {
+      state.femaleT = state.femaleTarget;
+    }
+    for (const u of femaleUniforms) u.value = state.femaleT;
+    if (skinMesh && skinMesh.morphTargetInfluences) {
+      skinMesh.morphTargetInfluences[0] = state.femaleT;
+    }
+    updateAcupointInstances();
+    buildFemaleGuides();
+    if (state.activeRulers.size > 0) rebuildActiveRulers();
+    state.needsRender = true;
+  }
+
+  // Smooth camera glide
+  if (state.camAnim) {
+    const t = Math.min(1, (now - state.camAnim.startTime) / state.camAnim.duration);
+    const ease = 1 - Math.pow(1 - t, 3);
+    camera.position.lerpVectors(state.camAnim.fromPos, state.camAnim.toPos, ease);
+    controls.target.lerpVectors(state.camAnim.fromTgt, state.camAnim.toTgt, ease);
+    if (t >= 1) state.camAnim = null;
+    state.needsRender = true;
+  }
+
+  if (controls.update()) {
+    state.needsRender = true;
+  }
+
+  if (state.needsRender) {
+    state.needsRender = false;
+    renderer.render(scene, camera);
+    updateSelectedPin();
+    if (renderer.info.render.calls !== lastRenderCalls) {
+      lastRenderCalls = renderer.info.render.calls;
+      updatePerfBadge();
+    }
+  }
+}
+
+// ============================================================================
+// 14. Bootstrap
+// ============================================================================
+async function init() {
+  const loadText = document.getElementById('loading-text');
+  try {
+    loadText.textContent = '載入繁體中文經絡・穴位與解剖索引…';
+    const [twRes, proxRes, ptsRes, merRes, rulRes] = await Promise.all([
+      fetch('./data/tw_dictionary.json').then((r) => r.json()),
+      fetch('./data/anatomy_proximity.json').then((r) => r.json()),
+      fetch('./data/points.json').then((r) => r.json()),
+      fetch('./data/meridians.json').then((r) => r.json()),
+      fetch('./data/rulers.json').then((r) => r.json()),
+    ]);
+
+    twDict = twRes;
+    proxData = proxRes;
+    meridiansRaw = merRes;
+    rulersRaw = rulRes;
+
+    // Combine 670 WHO points + EX-HN3 (印堂)
+    allPoints = [...ptsRes.points, ...(twDict.extra_points || [])];
+    for (const p of allPoints) {
+      pointById.set(p.id, p);
+      if (!pointsByMeridian.has(p.meridian)) pointsByMeridian.set(p.meridian, []);
+      pointsByMeridian.get(p.meridian).push(p);
+    }
+    Object.keys(twDict.meridians).forEach((k) => state.visibleMeridians.add(k));
+
+    buildLeftPanels();
+    setupSearch();
+    wireUIEvents();
+
+    loadText.textContent = '載入 3D 表皮、穴位與 14 經絡路線…';
+    await loadSkinLayer();
+    buildAcupoints();
+    buildMeridians();
+    buildFemaleGuides();
+
+    // Hide blocking overlay early once skin + points + meridians are visible!
+    document.getElementById('loading-overlay').classList.add('hidden');
+    requestAnimationFrame(animate);
+
+    // Load Muscle & Bone layers immediately in background (batched into 2 draw calls!)
+    await Promise.all([loadMuscleLayer(), loadBoneLayer()]);
+
+    // Optional URL deep-link support (e.g. ?gender=female&point=CV17_M)
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('gender') === 'female') {
+      state.femaleT = 1.0;
+      setGender('female');
+      for (const u of femaleUniforms) u.value = 1.0;
+      if (skinMesh?.morphTargetInfluences) skinMesh.morphTargetInfluences[0] = 1.0;
+      updateAcupointInstances();
+      buildFemaleGuides();
+    }
+    const qPeel = params.get('peel');
+    if (qPeel) applyMuscleDepthPreset(qPeel);
+    const qPt = params.get('point');
+    if (qPt && pointById.has(qPt)) {
+      selectPoint(pointById.get(qPt), true);
+    }
+  } catch (err) {
+    console.error(err);
+    loadText.textContent = `載入失敗：${err.message}（請確認是透過本機伺服器開啟，而非直接雙擊 file://）`;
+  }
+}
+
+init();

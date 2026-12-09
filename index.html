@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Acu361 繁體中文 3D 經絡・穴位・肌肉骨骼圖譜</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <button id="btn-toggle-left" class="icon-btn" title="收合／展開左側面板">☰</button>
+        <div class="brand-text">
+          <h1>3D 人體經絡・穴位・骨骼肌肉圖譜</h1>
+          <span class="subtitle">12 正經・任督二脈・361 WHO 經穴＋印堂・675 肌肉結構</span>
+        </div>
+      </div>
+
+      <!-- Gender Mode Switch -->
+      <div class="gender-switch" role="group" aria-label="男女模式切換">
+        <button id="btn-gender-male" class="seg-btn active" data-gender="male">♂ <span class="hide-xs">男性標準解剖</span><span class="show-xs">男</span></button>
+        <button id="btn-gender-female" class="seg-btn" data-gender="female">♀ <span class="hide-xs">女性模式（含胸部基準線）</span><span class="show-xs">女</span></button>
+      </div>
+
+      <!-- Camera Presets -->
+      <div class="cam-presets">
+        <button class="chip-btn" data-cam="full">全身</button>
+        <button class="chip-btn" data-cam="front">正面</button>
+        <button class="chip-btn" data-cam="back">背面</button>
+        <button class="chip-btn" data-cam="head">頭頸</button>
+        <button class="chip-btn" data-cam="chest">胸腹</button>
+        <button class="chip-btn" data-cam="arm">上肢</button>
+        <button class="chip-btn" data-cam="leg">下肢</button>
+      </div>
+
+      <div class="perf-badge" id="perf-badge" title="即時渲染效能統計">載入中…</div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <div class="workspace">
+      <!-- Mobile Drawer Backdrop -->
+      <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+
+      <!-- Left Sidebar -->
+      <aside id="left-panel" class="panel left-panel">
+        <div class="mobile-drawer-header">
+          <span>功能選單與圖層</span>
+          <button id="btn-close-left" class="icon-btn" title="關閉選單">✕</button>
+        </div>
+        <!-- Search -->
+        <div class="section search-box">
+          <div class="search-input-wrap">
+            <span class="search-icon">🔍</span>
+            <input id="search-input" type="text" placeholder="搜尋穴位（足三里/ST36）、肌肉（脛骨前肌）、骨頭…" autocomplete="off" />
+            <button id="search-clear" class="clear-btn hidden" title="清除">✕</button>
+          </div>
+          <div id="search-results" class="search-results hidden"></div>
+        </div>
+
+        <!-- Tabs -->
+        <div class="panel-tabs">
+          <button class="tab-btn active" data-tab="layers">圖層與肌肉</button>
+          <button class="tab-btn" data-tab="meridians">14 經絡</button>
+          <button class="tab-btn" data-tab="beginner">常用 25 穴</button>
+          <button class="tab-btn" data-tab="rulers">骨度分寸</button>
+        </div>
+
+        <!-- Tab 1: Layers & Anatomy -->
+        <div class="tab-content active" id="tab-layers">
+          <div class="card">
+            <div class="card-title">核心解剖圖層</div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-skin" checked />
+                <span class="dot" style="background:#d9b89c"></span>
+                <span>表皮（Skin）</span>
+              </label>
+              <span class="val-badge" id="skin-opacity-val">32%</span>
+            </div>
+            <div class="slider-row">
+              <span class="slider-hint">表皮透明度</span>
+              <input type="range" id="skin-opacity" min="0" max="100" value="32" />
+            </div>
+
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-muscle" checked />
+                <span class="dot" style="background:#c4514e"></span>
+                <span>肌肉（分 3 層深度可剝除）</span>
+              </label>
+              <span class="status-tag" id="status-muscle">載入中</span>
+            </div>
+            <div class="muscle-depth-box">
+              <div class="depth-quick-bar">
+                <button class="depth-btn active" data-depth-preset="all">全開 3 層</button>
+                <button class="depth-btn" data-depth-preset="peel1">剝除表淺層</button>
+                <button class="depth-btn" data-depth-preset="deep">只看深層</button>
+              </div>
+              <label class="toggle-label small depth-row">
+                <input type="checkbox" id="chk-muscle-l1" checked />
+                <span class="depth-dot d1"></span>
+                <span>第 1 層・表淺層（胸大、斜方、臀大、腓腸肌…）</span>
+              </label>
+              <label class="toggle-label small depth-row">
+                <input type="checkbox" id="chk-muscle-l2" checked />
+                <span class="depth-dot d2"></span>
+                <span>第 2 層・中層（胸小、菱形、臀中、比目魚肌…）</span>
+              </label>
+              <label class="toggle-label small depth-row">
+                <input type="checkbox" id="chk-muscle-l3" checked />
+                <span class="depth-dot d3"></span>
+                <span>第 3 層・深層（腹橫、腰大、梨狀、肋間肌…）</span>
+              </label>
+              <label class="toggle-label small depth-row">
+                <input type="checkbox" id="chk-show-fascia" />
+                <span class="depth-dot d0"></span>
+                <span>外覆筋膜與滑囊（預設隱藏以利辨識肌肉）</span>
+              </label>
+            </div>
+
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-bone" checked />
+                <span class="dot" style="background:#e6dec8"></span>
+                <span>骨骼（246 塊獨立骨骼）</span>
+              </label>
+              <span class="status-tag" id="status-bone">載入中</span>
+            </div>
+
+            <div class="divider"></div>
+            <div class="card-title">進階深層圖層（按需載入）</div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-organ" />
+                <span class="dot" style="background:#b9736b"></span>
+                <span>內臟（Organ）</span>
+              </label>
+              <span class="status-tag" id="status-organ">未載入</span>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-ligament" />
+                <span class="dot" style="background:#cfc7a5"></span>
+                <span>韌帶與軟骨（Ligament）</span>
+              </label>
+              <span class="status-tag" id="status-ligament">未載入</span>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-vessel" />
+                <span class="dot" style="background:#dc2626"></span>
+                <span>血管（Vessel）</span>
+              </label>
+              <span class="status-tag" id="status-vessel">未載入</span>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-nerve" />
+                <span class="dot" style="background:#facc15"></span>
+                <span>神經（Nerve）</span>
+              </label>
+              <span class="status-tag" id="status-nerve">未載入</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">經絡與定位標示</div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-points" checked />
+                <span class="dot" style="background:#38bdf8"></span>
+                <span>顯示穴位點（361 經穴＋印堂）</span>
+              </label>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-meridians" checked />
+                <span class="dot" style="background:#f59e0b"></span>
+                <span>顯示 14 經絡體表路線</span>
+              </label>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-side-both" checked />
+                <span class="dot" style="background:#94a3b8"></span>
+                <span>雙側顯示（取消則僅顯示左側＋正中線）</span>
+              </label>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-female-guides" />
+                <span class="dot" style="background:#f472b6"></span>
+                <span>顯示女性胸部基準線（鎖骨中線＋第 4/5 肋間）</span>
+              </label>
+            </div>
+            <div class="layer-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="chk-labels" checked />
+                <span class="dot" style="background:#34d399"></span>
+                <span>顯示選取目標 3D 浮動標籤</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card tip-card">
+            <div class="card-title">快速操作提示</div>
+            <ul class="mini-list">
+              <li><b>左鍵拖曳</b>旋轉、<b>右鍵拖曳</b>平移、<b>滾輪</b>縮放</li>
+              <li>直接<b>點擊任何穴位</b>：自動高亮下方對應肌肉與骨頭</li>
+              <li>直接<b>點擊任何一塊肌肉或骨頭</b>：顯示繁中名稱與上方穴位</li>
+              <li>找不到某塊肌肉？可用上方搜尋欄直接輸入中文肌名</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Tab 2: 14 Meridians -->
+        <div class="tab-content" id="tab-meridians">
+          <div class="meridian-actions">
+            <button id="btn-mer-all" class="small-btn">全部顯示</button>
+            <button id="btn-mer-none" class="small-btn">全部隱藏</button>
+            <button id="btn-mer-rendu" class="small-btn">只看任督二脈</button>
+          </div>
+          <div id="meridian-list" class="meridian-list"></div>
+        </div>
+
+        <!-- Tab 3: Beginner 25 Points -->
+        <div class="tab-content" id="tab-beginner">
+          <p class="panel-intro">精選新手最常用 25 個保健穴道，點選後立即飛至該處並顯示白話摸骨取穴教學與下方肌肉標註：</p>
+          <div id="beginner-list" class="beginner-list"></div>
+        </div>
+
+        <!-- Tab 4: B-cun Rulers -->
+        <div class="tab-content" id="tab-rulers">
+          <p class="panel-intro">中醫取穴依每個人自身骨骼比例等分為「寸」（骨度分寸法）。勾選下方尺標即可在 3D 人體上顯示起止骨性標誌：</p>
+          <div class="meridian-actions">
+            <button id="btn-rulers-clear" class="small-btn">清除所有尺標</button>
+          </div>
+          <div id="ruler-list" class="ruler-list"></div>
+        </div>
+      </aside>
+
+      <!-- 3D Viewport -->
+      <main class="viewport-wrap">
+        <div id="canvas-container"></div>
+
+        <!-- LINE In-App Browser Hint (only shown in LINE webview) -->
+        <div id="line-banner" class="line-banner hidden">
+          <span>💡 偵測到 LINE 內建瀏覽器：若操作較慢，點右下角「用預設瀏覽器開啟」會更順暢。</span>
+          <button id="btn-close-line-banner" class="clear-btn">✕</button>
+        </div>
+
+        <!-- Female Mode Info Banner -->
+        <div id="female-banner" class="female-banner hidden">
+          <span class="badge-pink">♀ 女性模式</span>
+          <span>已啟用女性體型輪廓與胸部定位基準線：女性胸部取穴請勿直接以乳頭定位，改以<b>粉紅虛線（鎖骨中線＝旁開 4 寸）</b>與<b>青色水平線（第 4、5 肋間隙）</b>對照骨骼。</span>
+        </div>
+
+        <!-- Loading Overlay -->
+        <div id="loading-overlay" class="loading-overlay">
+          <div class="spinner"></div>
+          <div id="loading-text">正在載入 3D 解剖模型與繁中經絡資料庫…</div>
+        </div>
+
+        <!-- Floating Hover Tooltip -->
+        <div id="hover-tooltip" class="hover-tooltip hidden"></div>
+
+        <!-- 3D Selected Anchor Pin Label -->
+        <div id="selected-pin" class="selected-pin hidden"></div>
+
+        <!-- Bottom Action Floating Bar -->
+        <div class="bottom-bar">
+          <button id="btn-clear-selection" class="pill-btn hidden">✕ 取消選取與隔離</button>
+          <button id="btn-restore-hidden" class="pill-btn pill-warn hidden">↺ 恢復已隱藏肌肉 (<span id="hidden-count">0</span>)</button>
+          <button id="btn-peel-cycle" class="pill-btn">🔪 肌肉剝層：3 層全開</button>
+          <button id="btn-xray-toggle" class="pill-btn">👁 透視模式</button>
+          <button id="btn-muscle-only" class="pill-btn">💪 純肌肉學習</button>
+        </div>
+      </main>
+
+      <!-- Right Detail Inspector -->
+      <aside id="right-panel" class="panel right-panel">
+        <div class="mobile-sheet-bar">
+          <span class="sheet-handle"></span>
+          <button id="btn-close-right" class="sheet-close-btn">✕ 收合詳情</button>
+        </div>
+        <div id="inspector-empty" class="inspector-empty">
+          <div class="empty-icon">🧭</div>
+          <h3>點選模型開始學習</h3>
+          <p>你可以直接在 3D 人體上：</p>
+          <ul>
+            <li>點擊任意 <b>穴位圓點</b> → 查看繁中定位、摸骨教學、下方對應肌肉與骨頭</li>
+            <li>點擊任意 <b>一塊肌肉</b> → 立刻高亮整塊肌肉、顯示繁體中文名稱與上方穴道</li>
+            <li>點擊任意 <b>一塊骨頭</b> → 辨識骨性標誌（取穴關鍵！）</li>
+          </ul>
+          <div class="anatomy-summary">
+            <div><strong>14</strong><span>12正經+任督</span></div>
+            <div><strong>362</strong><span>穴位（含印堂）</span></div>
+            <div><strong>228</strong><span>獨立骨骼肌</span></div>
+            <div><strong>142</strong><span>獨立骨骼</span></div>
+          </div>
+        </div>
+
+        <div id="inspector-content" class="inspector-content hidden"></div>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
