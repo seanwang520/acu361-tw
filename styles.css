@@ -415,6 +415,29 @@ html, body {
   background: rgba(16, 185, 129, 0.22);
   color: #6ee7b7;
 }
+.badge-organ {
+  background: rgba(244, 63, 94, 0.22);
+  color: #fda4af;
+}
+.organ-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  margin-top: 5px;
+  font-size: 10.5px;
+  color: var(--text-sub);
+}
+.organ-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.organ-legend i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
 
 .tung-banner {
   position: absolute;

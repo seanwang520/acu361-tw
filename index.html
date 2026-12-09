@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Acu361 繁體中文 3D 經絡・穴位・肌肉骨骼圖譜</title>
-  <link rel="stylesheet" href="./styles.css?v=7" />
+  <link rel="stylesheet" href="./styles.css?v=8" />
   <script type="importmap">
     {
       "imports": {
@@ -147,10 +147,27 @@
             <div class="layer-row">
               <label class="toggle-label">
                 <input type="checkbox" id="chk-organ" />
-                <span class="dot" style="background:#b9736b"></span>
-                <span>內臟（Organ）</span>
+                <span class="dot" style="background:#d9464f"></span>
+                <span>內臟（分色獨立臟器，可點選標註）</span>
               </label>
               <span class="status-tag" id="status-organ">未載入</span>
+            </div>
+            <div class="sub-row">
+              <label class="toggle-label small">
+                <input type="checkbox" id="chk-show-organ-extra" />
+                <span>顯示胸膜、大網膜與淋巴結（預設隱藏以免遮擋）</span>
+              </label>
+              <div class="organ-legend">
+                <span><i style="background:#d6303d"></i>心</span>
+                <span><i style="background:#e38f96"></i>肺</span>
+                <span><i style="background:#8f3329"></i>肝</span>
+                <span><i style="background:#299e57"></i>膽</span>
+                <span><i style="background:#d98254"></i>胃</span>
+                <span><i style="background:#852966"></i>脾</span>
+                <span><i style="background:#e6bd4d"></i>胰</span>
+                <span><i style="background:#a33d38"></i>腎</span>
+                <span><i style="background:#e0b86b"></i>膀胱</span>
+              </div>
             </div>
             <div class="layer-row">
               <label class="toggle-label">
@@ -328,7 +345,7 @@
         <!-- Bottom Action Floating Bar -->
         <div class="bottom-bar">
           <button id="btn-clear-selection" class="pill-btn hidden">✕ 取消選取與隔離</button>
-          <button id="btn-restore-hidden" class="pill-btn pill-warn hidden">↺ 恢復已隱藏肌肉 (<span id="hidden-count">0</span>)</button>
+          <button id="btn-restore-hidden" class="pill-btn pill-warn hidden">↺ 恢復已隱藏構造 (<span id="hidden-count">0</span>)</button>
           <button id="btn-neuro-toggle" class="pill-btn">🧠 神經實證：關</button>
           <button id="btn-tung-toggle" class="pill-btn">☯ 董氏奇穴：關</button>
           <button id="btn-peel-cycle" class="pill-btn">🔪 肌肉剝層：3 層全開</button>
@@ -365,6 +382,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=7"></script>
+  <script type="module" src="./app.js?v=8"></script>
 </body>
 </html>
