@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Acu361 繁體中文 3D 經絡・穴位・肌肉骨骼圖譜</title>
-  <link rel="stylesheet" href="./styles.css?v=11" />
+  <link rel="stylesheet" href="./styles.css?v=12" />
   <script type="importmap">
     {
       "imports": {
@@ -77,10 +77,11 @@
 
         <!-- Tabs -->
         <div class="panel-tabs">
-          <button class="tab-btn active" data-tab="layers" data-i18n="tab_layers">圖層與肌肉</button>
-          <button class="tab-btn" data-tab="meridians" data-i18n="tab_meridians">14 經絡</button>
-          <button class="tab-btn" data-tab="beginner" data-i18n="tab_beginner">實證／常用穴</button>
-          <button class="tab-btn" data-tab="rulers" data-i18n="tab_rulers">骨度分寸</button>
+          <button class="tab-btn active" data-tab="layers" data-i18n="tab_layers">圖層</button>
+          <button class="tab-btn" data-tab="symptoms" data-i18n="tab_symptoms">症狀</button>
+          <button class="tab-btn" data-tab="meridians" data-i18n="tab_meridians">經絡</button>
+          <button class="tab-btn" data-tab="beginner" data-i18n="tab_beginner">實證穴</button>
+          <button class="tab-btn" data-tab="rulers" data-i18n="tab_rulers">骨度</button>
         </div>
 
         <!-- Tab 1: Layers & Anatomy -->
@@ -200,18 +201,61 @@
             <div class="layer-row">
               <label class="toggle-label">
                 <input type="checkbox" id="chk-vessel" />
-                <span class="dot" style="background:#dc2626"></span>
-                <span data-i18n="layer_vessel">血管（Vessel）</span>
+                <span class="dot" style="background:#e52433"></span>
+                <span data-i18n="layer_vessel">血管（動脈紅／靜脈藍，可點選標註）</span>
               </label>
               <span class="status-tag" id="status-vessel" data-i18n="status_unloaded">未載入</span>
+            </div>
+            <div class="sub-row inline-sub">
+              <label class="toggle-label small">
+                <input type="checkbox" id="chk-vessel-artery" checked />
+                <span class="dot" style="background:#e52433"></span>
+                <span data-i18n="vessel_artery">動脈</span>
+              </label>
+              <label class="toggle-label small">
+                <input type="checkbox" id="chk-vessel-vein" checked />
+                <span class="dot" style="background:#2970e5"></span>
+                <span data-i18n="vessel_vein">靜脈</span>
+              </label>
             </div>
             <div class="layer-row">
               <label class="toggle-label">
                 <input type="checkbox" id="chk-nerve" />
-                <span class="dot" style="background:#facc15"></span>
-                <span data-i18n="layer_nerve">神經（Nerve）</span>
+                <span class="dot" style="background:#f5c71f"></span>
+                <span data-i18n="layer_nerve">神經（周邊神經黃／腦脊髓紫，可點選）</span>
               </label>
               <span class="status-tag" id="status-nerve" data-i18n="status_unloaded">未載入</span>
+            </div>
+            <div class="sub-row inline-sub">
+              <label class="toggle-label small">
+                <input type="checkbox" id="chk-nerve-pns" checked />
+                <span class="dot" style="background:#f5c71f"></span>
+                <span data-i18n="nerve_pns">周邊神經</span>
+              </label>
+              <label class="toggle-label small">
+                <input type="checkbox" id="chk-nerve-cns" checked />
+                <span class="dot" style="background:#c28fdb"></span>
+                <span data-i18n="nerve_cns">腦／脊髓與感官</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- 3D Cross-Section Clipping Card -->
+          <div class="card">
+            <div class="card-title" data-i18n="card_clip">🔪 3D 剖面切片（類 MRI／CT 切面）</div>
+            <div class="clip-axis-bar">
+              <button class="clip-btn active" data-clip-axis="off" data-i18n="clip_off">關閉</button>
+              <button class="clip-btn" data-clip-axis="y" data-i18n="clip_y">橫切面 Y</button>
+              <button class="clip-btn" data-clip-axis="x" data-i18n="clip_x">矢狀面 X</button>
+              <button class="clip-btn" data-clip-axis="z" data-i18n="clip_z">冠狀面 Z</button>
+            </div>
+            <div id="clip-controls" class="clip-controls hidden">
+              <div class="slider-row" style="padding-left:0">
+                <span class="slider-hint" data-i18n="clip_pos_hint">切面位置</span>
+                <input type="range" id="clip-pos" min="0" max="1720" value="1120" />
+                <span class="val-badge" id="clip-pos-val">1120 mm</span>
+              </div>
+              <button id="btn-clip-flip" class="small-btn" style="width:100%;margin-top:4px" data-i18n="clip_flip">⇄ 反轉切面方向</button>
             </div>
           </div>
 
@@ -277,6 +321,12 @@
               <li>找不到結構？可用上方搜尋欄輸入中文或英文關鍵字</li>
             </ul>
           </div>
+        </div>
+
+        <!-- Tab 1b: Symptom / Body-Region Reverse Lookup -->
+        <div class="tab-content" id="tab-symptoms">
+          <p class="panel-intro" data-i18n="sym_intro">點選常見日常不適部位，一鍵在 3D 人體上同時高亮相關緊繃肌肉、傳統經穴與董氏奇穴（供學習辨識方位用）：</p>
+          <div id="symptom-list" class="symptom-list"></div>
         </div>
 
         <!-- Tab 2: 14 Meridians -->
@@ -368,6 +418,7 @@
           <button id="btn-restore-hidden" class="pill-btn pill-warn hidden"><span data-i18n="btn_restore_prefix">↺ 恢復已隱藏構造</span> (<span id="hidden-count">0</span>)</button>
           <button id="btn-neuro-toggle" class="pill-btn" data-i18n="btn_neuro_off">🧠 神經實證：關</button>
           <button id="btn-tung-toggle" class="pill-btn" data-i18n="btn_tung_off">☯ 董氏奇穴：關</button>
+          <button id="btn-clip-toggle" class="pill-btn" data-i18n="btn_clip_off">✂️ 剖面切片：關</button>
           <button id="btn-peel-cycle" class="pill-btn" data-i18n="btn_peel_all">🔪 肌肉剝層：3 層全開</button>
           <button id="btn-xray-toggle" class="pill-btn" data-i18n="btn_xray">👁 透視模式</button>
           <button id="btn-muscle-only" class="pill-btn" data-i18n="btn_muscle_only">💪 純肌肉學習</button>
@@ -402,6 +453,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=11"></script>
+  <script type="module" src="./app.js?v=12"></script>
 </body>
 </html>

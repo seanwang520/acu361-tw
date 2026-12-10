@@ -297,13 +297,16 @@ html, body {
 .badge-bone { background: rgba(234,179,8,0.2); color: #fde047; }
 .badge-meridian { background: rgba(52,211,153,0.2); color: #6ee7b7; }
 .badge-ligament { background: rgba(56,189,248,0.22); color: #7dd3fc; }
+.badge-vessel { background: rgba(239,68,68,0.22); color: #fda4af; }
+.badge-nerve { background: rgba(250,204,21,0.22); color: #fde047; }
+.badge-symptom { background: rgba(244,114,182,0.22); color: #f9a8d4; }
 
 /* Panel Tabs */
 .panel-tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   border-bottom: 1px solid var(--border);
-  padding: 0 8px;
+  padding: 0 6px;
   gap: 2px;
 }
 
@@ -312,10 +315,11 @@ html, body {
   border: none;
   border-bottom: 2px solid transparent;
   color: var(--text-sub);
-  padding: 8px 4px;
-  font-size: 12px;
+  padding: 8px 2px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 .tab-btn:hover { color: var(--text-main); }
 .tab-btn.active {
@@ -458,6 +462,92 @@ html, body {
 }
 .organ-legend b {
   font-weight: 500;
+}
+
+.inline-sub {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.clip-axis-bar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.clip-btn {
+  background: #0f172a;
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.clip-btn:hover { color: var(--text-main); border-color: var(--accent); }
+.clip-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--accent);
+  color: #e0f2fe;
+}
+.clip-controls {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255,255,255,0.06);
+}
+.pill-btn.pill-clip-on {
+  background: rgba(14, 165, 233, 0.28);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+/* Symptom Cards */
+.symptom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.sym-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 10px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-main);
+  transition: all 0.15s ease;
+}
+.sym-card:hover {
+  border-color: var(--pink);
+  background: var(--bg-hover);
+}
+.sym-card.active {
+  border-color: #f472b6;
+  background: rgba(244, 114, 182, 0.14);
+}
+.sym-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.sym-name { font-weight: 700; font-size: 13px; }
+.sym-region {
+  font-size: 10px;
+  color: #f9a8d4;
+  background: rgba(244, 114, 182, 0.16);
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.sym-meta {
+  font-size: 11px;
+  color: var(--text-sub);
+  line-height: 1.4;
 }
 
 .tung-banner {
@@ -1161,6 +1251,8 @@ html, body {
 .tag-bone { background: rgba(234,179,8,0.2); color: #fde047; }
 .tag-pink { background: rgba(244,114,182,0.2); color: #f9a8d4; }
 .tag-ligament { background: rgba(56,189,248,0.22); color: #7dd3fc; }
+.tag-vessel { background: rgba(239,68,68,0.22); color: #fca5a5; }
+.tag-nerve { background: rgba(250,204,21,0.22); color: #fde047; }
 .tag-warn { background: rgba(248,113,113,0.2); color: #fca5a5; }
 
 .insp-title {

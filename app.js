@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { GLTFLoader } from './vendor/GLTFLoader.js';
 import { mergeGeometries } from './vendor/BufferGeometryUtils.js';
-import { tr, applyStaticI18n, TUNG_CHIPS_EN } from './i18n.js?v=11';
+import { tr, applyStaticI18n, TUNG_CHIPS_EN } from './i18n.js?v=12';
 
 // ============================================================================
 // 1. Unified Anatomical Female Warp (shared identically between JS & GLSL)
@@ -254,6 +254,14 @@ const state = {
   muscleDepth: { 1: true, 2: true, 3: true, fascia: false },
   showOrganExtra: false,
   showLigamentCapsule: false,
+  showVesselArtery: true,
+  showVesselVein: true,
+  showNervePns: true,
+  showNerveCns: true,
+  clipAxis: 'off', // 'off' | 'y' | 'x' | 'z'
+  clipPos: 1120,
+  clipFlip: false,
+  activeSymptom: null,
   onlyNeuroBeginner: false,
   layerStatus: {}, // key -> { keyName, count, ready }
   hiddenParts: new Set(), // "layerKey:partId"
@@ -280,10 +288,14 @@ const MUSCLE_CORE_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3'];
 const MUSCLE_ALL_KEYS = ['muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia'];
 const ORGAN_KEYS = ['organ_core', 'organ_extra', 'organ_male_repro', 'organ_female_repro'];
 const LIGAMENT_KEYS = ['ligament_core', 'ligament_capsule'];
+const VESSEL_KEYS = ['vessel_artery', 'vessel_vein'];
+const NERVE_KEYS = ['nerve_pns', 'nerve_cns'];
 const PICKABLE_KEYS = [
   'muscle_l1', 'muscle_l2', 'muscle_l3', 'muscle_fascia',
   'bone', 'organ_core', 'organ_extra', 'organ_male_repro', 'organ_female_repro',
   'ligament_core', 'ligament_capsule',
+  'vessel_artery', 'vessel_vein',
+  'nerve_pns', 'nerve_cns',
 ];
 
 // Loaded Data
@@ -293,6 +305,9 @@ let neuroData = null;
 let tungData = null;
 let organData = null;
 let ligamentData = null;
+let vesselData = null;
+let nerveData = null;
+let symptomData = null;
 let tungById = new Map();
 let allPoints = [];
 let pointById = new Map();
@@ -325,9 +340,13 @@ let activeNeuroPulses = []; // { mesh, curve, offset }
 let activeNeuroPinData = []; // { pos3: [x,y,z], label, color, isSpine, offsetY }
 let skinMesh = null;
 
-// Track all custom shader uniforms that need uFemale / uArmRad updates
+// Track all custom shader uniforms that need uFemale / uArmRad / uClip updates
 const femaleUniforms = [];
 const sharedArmUniform = { value: state.armRad };
+const sharedClipEnabled = { value: 0.0 };
+const sharedClipPlane = { value: new THREE.Vector4(0, 1, 0, 1120) };
+const allClipMaterials = [];
+let clipFrameGroup = new THREE.Group();
 
 // ============================================================================
 // 3. Three.js Renderer, Scene, Camera, Lights
@@ -407,6 +426,97 @@ scene.add(femaleGuideGroup);
 scene.add(neuroGroup);
 scene.add(tungGroup);
 tungGroup.add(tungDaomaGroup);
+scene.add(clipFrameGroup);
+
+function buildClipFrame() {
+  const w = 780, h = 520;
+  const fillGeo = new THREE.PlaneGeometry(w, h);
+  const fillMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.09,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const fillMesh = new THREE.Mesh(fillGeo, fillMat);
+  const edges = new THREE.EdgesGeometry(fillGeo);
+  const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 });
+  const border = new THREE.LineSegments(edges, lineMat);
+  clipFrameGroup.add(fillMesh, border);
+  clipFrameGroup.renderOrder = 32;
+  clipFrameGroup.visible = false;
+}
+buildClipFrame();
+
+const CLIP_RANGES = {
+  y: { min: 0, max: 1720, def: 1120 },
+  x: { min: -260, max: 260, def: 0 },
+  z: { min: -160, max: 160, def: 10 },
+};
+
+function setClipState(axis, pos = null, flip = null) {
+  const prevAxis = state.clipAxis;
+  state.clipAxis = axis;
+  if (flip !== null) state.clipFlip = flip;
+  const range = CLIP_RANGES[axis];
+  const slider = document.getElementById('clip-pos');
+  const controlsBox = document.getElementById('clip-controls');
+
+  document.querySelectorAll('.clip-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.clipAxis === axis);
+  });
+
+  const enabled = axis !== 'off' && Boolean(range);
+  if (enabled) {
+    slider.min = range.min;
+    slider.max = range.max;
+    state.clipPos = pos !== null ? pos : (prevAxis !== axis ? range.def : state.clipPos);
+    slider.value = state.clipPos;
+    document.getElementById('clip-pos-val').textContent = `${state.clipPos} mm`;
+    controlsBox?.classList.remove('hidden');
+
+    const sgn = state.clipFlip ? -1 : 1;
+    const nx = axis === 'x' ? sgn : 0;
+    const ny = axis === 'y' ? sgn : 0;
+    const nz = axis === 'z' ? sgn : 0;
+    sharedClipPlane.value.set(nx, ny, nz, sgn * state.clipPos);
+    sharedClipEnabled.value = 1.0;
+
+    // Position & orient visual slice frame
+    clipFrameGroup.visible = true;
+    clipFrameGroup.rotation.set(0, 0, 0);
+    if (axis === 'y') {
+      clipFrameGroup.rotation.x = Math.PI / 2;
+      clipFrameGroup.position.set(0, state.clipPos, 0);
+    } else if (axis === 'x') {
+      clipFrameGroup.rotation.y = Math.PI / 2;
+      clipFrameGroup.position.set(state.clipPos, 920, 0);
+    } else {
+      clipFrameGroup.position.set(0, 920, state.clipPos);
+    }
+  } else {
+    sharedClipEnabled.value = 0.0;
+    clipFrameGroup.visible = false;
+    controlsBox?.classList.add('hidden');
+  }
+
+  for (const mat of allClipMaterials) {
+    const targetSide = enabled ? THREE.DoubleSide : THREE.FrontSide;
+    if (mat.side !== targetSide) {
+      mat.side = targetSide;
+      mat.needsUpdate = true;
+    }
+  }
+
+  const pill = document.getElementById('btn-clip-toggle');
+  if (pill) {
+    pill.textContent = enabled ? t('btn_clip_on') : t('btn_clip_off');
+    pill.classList.toggle('pill-clip-on', enabled);
+  }
+  updateAcupointInstances();
+  updateTungInstances();
+  requestRender();
+}
 
 // Adaptive DPR for locked 60+ FPS during orbit drags
 let dprRestoreTimer = null;
@@ -451,6 +561,8 @@ function createBatchedMaterial(options) {
   const uniforms = {
     uFemale: { value: state.femaleT },
     uArmRad: sharedArmUniform,
+    uClipEnabled: sharedClipEnabled,
+    uClipPlane: sharedClipPlane,
     uHoverId: { value: -1.0 },
     uSelectId: { value: -1.0 },
     uAux0: { value: -1.0 },
@@ -468,9 +580,10 @@ function createBatchedMaterial(options) {
     metalness: options.metalness ?? 0.04,
     transparent: options.transparent ?? false,
     opacity: options.opacity ?? 1.0,
-    side: options.side ?? THREE.FrontSide,
+    side: state.clipAxis !== 'off' ? THREE.DoubleSide : (options.side ?? THREE.FrontSide),
     depthWrite: options.depthWrite ?? true,
   });
+  allClipMaterials.push(mat);
 
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
@@ -480,6 +593,7 @@ function createBatchedMaterial(options) {
         `#include <common>
         attribute float aPartId;
         varying float vPartId;
+        varying vec3 vWorldPos;
         uniform float uFemale;
         uniform float uArmRad;
         ${WARP_FEMALE_GLSL}`
@@ -493,7 +607,8 @@ function createBatchedMaterial(options) {
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vPartId = aPartId;
-        transformed = applyFemaleWarp(transformed, uFemale, uArmRad);`
+        transformed = applyFemaleWarp(transformed, uFemale, uArmRad);
+        vWorldPos = transformed;`
       );
 
     shader.fragmentShader = shader.fragmentShader
@@ -501,6 +616,9 @@ function createBatchedMaterial(options) {
         '#include <common>',
         `#include <common>
         varying float vPartId;
+        varying vec3 vWorldPos;
+        uniform float uClipEnabled;
+        uniform vec4 uClipPlane;
         uniform float uHoverId;
         uniform float uSelectId;
         uniform float uAux0;
@@ -512,6 +630,9 @@ function createBatchedMaterial(options) {
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
+        if (uClipEnabled > 0.5 && dot(vWorldPos, uClipPlane.xyz) > uClipPlane.w) {
+          discard;
+        }
         if (uIsolateId >= 0.0) {
           if (abs(vPartId - uIsolateId) > 0.5) discard;
         } else if (texture2D(uHiddenTex, vec2((vPartId + 0.5) / 512.0, 0.5)).r > 0.5) {
@@ -555,6 +676,8 @@ function createPickingMaterial(layerOffset, isolateUniform, hiddenTexUniform) {
     uniforms: {
       uFemale,
       uArmRad: sharedArmUniform,
+      uClipEnabled: sharedClipEnabled,
+      uClipPlane: sharedClipPlane,
       uLayerOffset: { value: layerOffset },
       uIsolateId: isolateUniform,
       uHiddenTex: hiddenTexUniform,
@@ -562,21 +685,29 @@ function createPickingMaterial(layerOffset, isolateUniform, hiddenTexUniform) {
     vertexShader: `
       attribute float aPartId;
       varying float vPartId;
+      varying vec3 vWorldPos;
       uniform float uFemale;
       uniform float uArmRad;
       ${WARP_FEMALE_GLSL}
       void main() {
         vPartId = aPartId;
         vec3 p = applyFemaleWarp(position, uFemale, uArmRad);
+        vWorldPos = p;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
       }
     `,
     fragmentShader: `
       varying float vPartId;
+      varying vec3 vWorldPos;
+      uniform float uClipEnabled;
+      uniform vec4 uClipPlane;
       uniform float uLayerOffset;
       uniform float uIsolateId;
       uniform sampler2D uHiddenTex;
       void main() {
+        if (uClipEnabled > 0.5 && dot(vWorldPos, uClipPlane.xyz) > uClipPlane.w) {
+          discard;
+        }
         if (uIsolateId >= 0.0) {
           if (abs(vPartId - uIsolateId) > 0.5) discard;
         } else if (texture2D(uHiddenTex, vec2((vPartId + 0.5) / 512.0, 0.5)).r > 0.5) {
@@ -667,18 +798,23 @@ async function loadSkinLayer() {
   });
   skinMat.onBeforeCompile = (shader) => {
     shader.uniforms.uArmRad = sharedArmUniform;
+    shader.uniforms.uClipEnabled = sharedClipEnabled;
+    shader.uniforms.uClipPlane = sharedClipPlane;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', `#include <common>\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
+      .replace('#include <common>', `#include <common>\nvarying vec3 vWorldPos;\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
       .replace(
         '#include <morphnormal_vertex>',
         `#include <morphnormal_vertex>\nobjectNormal = applyArmAbductNormal(objectNormal, position, uArmRad);`
       )
       .replace(
         '#include <morphtarget_vertex>',
-        `#include <morphtarget_vertex>\ntransformed = applyArmAbduct(transformed, uArmRad);`
+        `#include <morphtarget_vertex>\ntransformed = applyArmAbduct(transformed, uArmRad);\nvWorldPos = transformed;`
       );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vWorldPos;\nuniform float uClipEnabled;\nuniform vec4 uClipPlane;`)
+      .replace('#include <color_fragment>', `#include <color_fragment>\nif (uClipEnabled > 0.5 && dot(vWorldPos, uClipPlane.xyz) > uClipPlane.w) discard;`);
   };
-  skinMat.customProgramCacheKey = () => 'skin-arm-abduct';
+  skinMat.customProgramCacheKey = () => 'skin-arm-abduct-clip';
 
   skinMesh = new THREE.Mesh(srcGeo, skinMat);
   skinMesh.renderOrder = 10;
@@ -1166,49 +1302,159 @@ async function loadLigamentLayer() {
   setLayerStatus('ligament', 'status_loaded_ligament', coreParts.length + capParts.length, true);
 }
 
+function syncVesselVisibility() {
+  const masterOn = document.getElementById('chk-vessel').checked;
+  if (layers.vessel_artery) layers.vessel_artery.mesh.visible = masterOn && state.showVesselArtery;
+  if (layers.vessel_vein) layers.vessel_vein.mesh.visible = masterOn && state.showVesselVein;
+  updatePerfBadge();
+  requestRender();
+}
+
+async function loadVesselLayer() {
+  if (layers.vessel_artery) {
+    syncVesselVisibility();
+    return;
+  }
+  setLayerStatus('vessel', 'status_loading', null, false);
+  const gltf = await loader.loadAsync('./data/body/vessel.glb');
+  gltf.scene.updateMatrixWorld(true);
+
+  const artGeos = [], artParts = [], artMap = new Map();
+  const veinGeos = [], veinParts = [], veinMap = new Map();
+
+  const toLin = (v, shade) => {
+    const s = Math.min(1, Math.max(0, v * shade));
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+
+  gltf.scene.traverse((c) => {
+    if (!c.isMesh) return;
+    const name = c.userData?.name || c.parent?.userData?.name || c.name || 'Vessel';
+    const base = stripSide(name);
+    const meta = vesselData?.structures?.[base] || { zh: base, cat: 'artery', vein: false };
+    const catInfo = vesselData?.categories?.[meta.cat] || { rgb: [0.90, 0.14, 0.20] };
+    const h = hashString(base);
+    const shade = 0.88 + h * 0.22;
+    const rgb = [toLin(catInfo.rgb[0], shade), toLin(catInfo.rgb[1], shade), toLin(catInfo.rgb[2], shade)];
+
+    if (meta.vein) {
+      const id = veinParts.length;
+      veinGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+      veinParts.push({ id, name, base, zh: meta.zh, cat: meta.cat });
+      veinMap.set(name, id);
+    } else {
+      const id = artParts.length;
+      artGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+      artParts.push({ id, name, base, zh: meta.zh, cat: meta.cat });
+      artMap.set(name, id);
+    }
+  });
+
+  if (artGeos.length) {
+    const merged = mergeGeometries(artGeos, false);
+    artGeos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({ key: 'vessel-artery', roughness: 0.34, metalness: 0.06 });
+    const mesh = new THREE.Mesh(merged, mat);
+    scene.add(mesh);
+    const pickMesh = new THREE.Mesh(merged, createPickingMaterial(4000.0, uniforms.uIsolateId, uniforms.uHiddenTex));
+    pickingScene.add(pickMesh);
+    layers.vessel_artery = { mesh, pickMesh, uniforms, hiddenMask, parts: artParts, nameToId: artMap, layerOffset: 4000 };
+  }
+
+  if (veinGeos.length) {
+    const merged = mergeGeometries(veinGeos, false);
+    veinGeos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({ key: 'vessel-vein', roughness: 0.36, metalness: 0.06 });
+    const mesh = new THREE.Mesh(merged, mat);
+    scene.add(mesh);
+    const pickMesh = new THREE.Mesh(merged, createPickingMaterial(4500.0, uniforms.uIsolateId, uniforms.uHiddenTex));
+    pickingScene.add(pickMesh);
+    layers.vessel_vein = { mesh, pickMesh, uniforms, hiddenMask, parts: veinParts, nameToId: veinMap, layerOffset: 4500 };
+  }
+
+  syncVesselVisibility();
+  setLayerStatus('vessel', 'status_loaded_vessel', artParts.length + veinParts.length, true);
+}
+
+function syncNerveVisibility() {
+  const masterOn = document.getElementById('chk-nerve').checked;
+  if (layers.nerve_pns) layers.nerve_pns.mesh.visible = masterOn && state.showNervePns;
+  if (layers.nerve_cns) layers.nerve_cns.mesh.visible = masterOn && state.showNerveCns;
+  updatePerfBadge();
+  requestRender();
+}
+
+async function loadNerveLayer() {
+  if (layers.nerve_pns) {
+    syncNerveVisibility();
+    return;
+  }
+  setLayerStatus('nerve', 'status_loading', null, false);
+  const gltf = await loader.loadAsync('./data/body/nerve.glb');
+  gltf.scene.updateMatrixWorld(true);
+
+  const pnsGeos = [], pnsParts = [], pnsMap = new Map();
+  const cnsGeos = [], cnsParts = [], cnsMap = new Map();
+
+  const toLin = (v, shade) => {
+    const s = Math.min(1, Math.max(0, v * shade));
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+
+  gltf.scene.traverse((c) => {
+    if (!c.isMesh) return;
+    const name = c.userData?.name || c.parent?.userData?.name || c.name || 'Nerve';
+    const base = stripSide(name);
+    const meta = nerveData?.structures?.[base] || { zh: base, cat: 'pns', cns: false };
+    const catInfo = nerveData?.categories?.[meta.cat] || { rgb: [0.96, 0.78, 0.12] };
+    const h = hashString(base);
+    const shade = 0.88 + h * 0.22;
+    const rgb = [toLin(catInfo.rgb[0], shade), toLin(catInfo.rgb[1], shade), toLin(catInfo.rgb[2], shade)];
+
+    if (meta.cns) {
+      const id = cnsParts.length;
+      cnsGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+      cnsParts.push({ id, name, base, zh: meta.zh, cat: meta.cat });
+      cnsMap.set(name, id);
+    } else {
+      const id = pnsParts.length;
+      pnsGeos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, id, rgb));
+      pnsParts.push({ id, name, base, zh: meta.zh, cat: meta.cat });
+      pnsMap.set(name, id);
+    }
+  });
+
+  if (pnsGeos.length) {
+    const merged = mergeGeometries(pnsGeos, false);
+    pnsGeos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({ key: 'nerve-pns', roughness: 0.36, metalness: 0.05 });
+    const mesh = new THREE.Mesh(merged, mat);
+    scene.add(mesh);
+    const pickMesh = new THREE.Mesh(merged, createPickingMaterial(5000.0, uniforms.uIsolateId, uniforms.uHiddenTex));
+    pickingScene.add(pickMesh);
+    layers.nerve_pns = { mesh, pickMesh, uniforms, hiddenMask, parts: pnsParts, nameToId: pnsMap, layerOffset: 5000 };
+  }
+
+  if (cnsGeos.length) {
+    const merged = mergeGeometries(cnsGeos, false);
+    cnsGeos.forEach((g) => g.dispose());
+    const { mat, uniforms, hiddenMask } = createBatchedMaterial({ key: 'nerve-cns', roughness: 0.42, metalness: 0.04 });
+    const mesh = new THREE.Mesh(merged, mat);
+    scene.add(mesh);
+    const pickMesh = new THREE.Mesh(merged, createPickingMaterial(5500.0, uniforms.uIsolateId, uniforms.uHiddenTex));
+    pickingScene.add(pickMesh);
+    layers.nerve_cns = { mesh, pickMesh, uniforms, hiddenMask, parts: cnsParts, nameToId: cnsMap, layerOffset: 5500 };
+  }
+
+  syncNerveVisibility();
+  setLayerStatus('nerve', 'status_loaded_nerve', pnsParts.length + cnsParts.length, true);
+}
+
 async function loadOptionalLayer(layerKey) {
   if (layerKey === 'organ') return loadOrganLayer();
   if (layerKey === 'ligament') return loadLigamentLayer();
-  if (layers[layerKey]) {
-    layers[layerKey].mesh.visible = true;
-    requestRender();
-    return;
-  }
-  setLayerStatus(layerKey, 'status_loading', null, false);
-  const gltf = await loader.loadAsync(`./data/body/${layerKey}.glb`);
-  gltf.scene.updateMatrixWorld(true);
-
-  const geos = [];
-  const baseRgb = OPTIONAL_COLORS[layerKey] || [0.7, 0.7, 0.7];
-  let idx = 0;
-  gltf.scene.traverse((c) => {
-    if (!c.isMesh) return;
-    const name = c.userData?.name || c.parent?.userData?.name || c.name || `${layerKey}_${idx}`;
-    const h = hashString(name);
-    let rgb = [
-      Math.min(1, baseRgb[0] * (0.88 + h * 0.24)),
-      Math.min(1, baseRgb[1] * (0.88 + h * 0.24)),
-      Math.min(1, baseRgb[2] * (0.88 + h * 0.24)),
-    ];
-    if (layerKey === 'vessel' && name.toLowerCase().includes('vein')) {
-      rgb = [0.22, 0.42, 0.78]; // veins in anatomical blue!
-    }
-    geos.push(prepareGeometryForMerge(c.geometry, c.matrixWorld, idx++, rgb));
-  });
-
-  const merged = mergeGeometries(geos, false);
-  geos.forEach((g) => g.dispose());
-  const { mat, uniforms } = createBatchedMaterial({
-    key: layerKey,
-    roughness: 0.55,
-  });
-  const mesh = new THREE.Mesh(merged, mat);
-  mesh.visible = document.getElementById(`chk-${layerKey}`).checked;
-  scene.add(mesh);
-  layers[layerKey] = { mesh, uniforms, parts: [] };
-  setLayerStatus(layerKey, 'status_loaded', null, true);
-  updatePerfBadge();
-  requestRender();
+  if (layerKey === 'vessel') return loadVesselLayer();
+  if (layerKey === 'nerve') return loadNerveLayer();
 }
 
 function setLayerStatus(key, msgKey, count = null, ready = false) {
@@ -1261,10 +1507,18 @@ function buildAcupoints() {
   updateAcupointInstances();
 }
 
+function isClippedOut(pos3) {
+  if (state.clipAxis === 'off') return false;
+  const [wx, wy, wz] = warpFemaleJS(pos3[0], pos3[1], pos3[2], state.femaleT, false);
+  const cp = sharedClipPlane.value;
+  return (wx * cp.x + wy * cp.y + wz * cp.z) > cp.w;
+}
+
 function isPointVisible(p) {
   if (!state.showPoints) return false;
   if (!state.visibleMeridians.has(p.meridian)) return false;
   if (!state.showBothSides && p.side === 'R') return false;
+  if (isClippedOut(p.pos)) return false;
   return true;
 }
 
@@ -1291,12 +1545,16 @@ function updateAcupointInstances() {
     const isHov = p.id === hovId;
     const isFemChest = state.gender === 'female' && twDict.points[p.code]?.female_chest;
     const neuroEv = state.neuroMode && neuroData?.evidence?.[p.code];
+    const isSymPt = state.activeSymptom && state.activeSymptom.points.includes(p.id);
 
     let scale = 1.0;
     if (isSel) scale = 2.0;
     else if (isHov) scale = 1.65;
+    else if (isSymPt) scale = 1.85;
     else if (state.neuroMode) {
       scale = neuroEv ? (neuroEv.level === 'strong' ? 1.75 : 1.48) : 0.52;
+    } else if (state.activeSymptom) {
+      scale = 0.62;
     } else if (p.extra) {
       scale = 1.35;
     }
@@ -1309,6 +1567,8 @@ function updateAcupointInstances() {
       selPos = [wx, wy, wz];
     } else if (isHov) {
       tmpColor.setHex(0xffffff);
+    } else if (isSymPt) {
+      tmpColor.setHex(0xf472b6);
     } else if (state.neuroMode) {
       if (neuroEv) {
         tmpColor.setHex(neuroEv.level === 'strong' ? 0xe879f9 : 0x38bdf8);
@@ -1355,18 +1615,23 @@ function buildMeridians() {
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uFemale = uFemale;
       shader.uniforms.uArmRad = sharedArmUniform;
+      shader.uniforms.uClipEnabled = sharedClipEnabled;
+      shader.uniforms.uClipPlane = sharedClipPlane;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', `#include <common>\nattribute vec3 aCenter;\nuniform float uFemale;\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
+        .replace('#include <common>', `#include <common>\nattribute vec3 aCenter;\nvarying vec3 vWorldPos;\nuniform float uFemale;\nuniform float uArmRad;\n${WARP_FEMALE_GLSL}`)
         .replace(
           '#include <beginnormal_vertex>',
           `#include <beginnormal_vertex>\nobjectNormal = applyArmAbductNormal(objectNormal, aCenter, uArmRad);`
         )
         .replace(
           '#include <begin_vertex>',
-          `#include <begin_vertex>\nvec3 tubeOff = transformed - aCenter;\ntransformed = applyFemaleWarp(aCenter, uFemale, uArmRad) + rotateByArmAngle(tubeOff, aCenter, uArmRad);`
+          `#include <begin_vertex>\nvec3 tubeOff = transformed - aCenter;\ntransformed = applyFemaleWarp(aCenter, uFemale, uArmRad) + rotateByArmAngle(tubeOff, aCenter, uArmRad);\nvWorldPos = transformed;`
         );
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', `#include <common>\nvarying vec3 vWorldPos;\nuniform float uClipEnabled;\nuniform vec4 uClipPlane;`)
+        .replace('#include <color_fragment>', `#include <color_fragment>\nif (uClipEnabled > 0.5 && dot(vWorldPos, uClipPlane.xyz) > uClipPlane.w) discard;`);
     };
-    mat.customProgramCacheKey = () => 'meridian-tube-warped-v2';
+    mat.customProgramCacheKey = () => 'meridian-tube-warped-v3';
 
     for (const [side, segments] of Object.entries(mData.lines)) {
       const sideGroup = new THREE.Group();
@@ -1459,6 +1724,7 @@ function buildTungLayer() {
 function isTungVisible(tp) {
   if (!state.tungMode) return false;
   if (!state.showBothSides && tp.side === 'R') return false;
+  if (isClippedOut(tp.pos)) return false;
   return true;
 }
 
@@ -1482,10 +1748,11 @@ function updateTungInstances() {
     dummyObj.position.set(wx, wy, wz);
     const isSel = tp.id === selId;
     const isHov = tp.id === hovId;
+    const isSymTung = state.activeSymptom && state.activeSymptom.tung.includes(tp.id);
     const isSameGroup = selGroup && tp.group === selGroup && tp.side === state.selected.point.side;
     const isFinger = tp.zone === '11';
     const baseScale = isFinger ? 0.52 : 1.15;
-    const scale = isSel ? (isFinger ? 0.95 : 1.9) : isHov ? (isFinger ? 0.8 : 1.65) : isSameGroup ? (isFinger ? 0.68 : 1.45) : baseScale;
+    const scale = isSel ? (isFinger ? 0.95 : 1.9) : isHov ? (isFinger ? 0.8 : 1.65) : isSymTung ? (isFinger ? 0.9 : 1.8) : isSameGroup ? (isFinger ? 0.68 : 1.45) : baseScale;
     dummyObj.scale.setScalar(scale);
     dummyObj.rotation.set(0, Math.PI / 4, 0);
     dummyObj.updateMatrix();
@@ -1496,6 +1763,8 @@ function updateTungInstances() {
       selPos = [wx, wy, wz];
     } else if (isHov) {
       tmpColor.setHex(0xffffff);
+    } else if (isSymTung) {
+      tmpColor.setHex(0x34d399);
     } else if (isSameGroup) {
       tmpColor.setHex(0x6ee7b7);
     } else {
@@ -1891,6 +2160,22 @@ function pickAnatomyGPU(mx, my, w, h) {
 
   const id = pickPixel[0] + (pickPixel[1] << 8) + (pickPixel[2] << 16);
   if (id === 0) return null;
+  if (id >= 5500 && layers.nerve_cns) {
+    const part = layers.nerve_cns.parts[id - 5500];
+    return part ? { type: 'nerve', layerKey: 'nerve_cns', part } : null;
+  }
+  if (id >= 5000 && layers.nerve_pns) {
+    const part = layers.nerve_pns.parts[id - 5000];
+    return part ? { type: 'nerve', layerKey: 'nerve_pns', part } : null;
+  }
+  if (id >= 4500 && layers.vessel_vein) {
+    const part = layers.vessel_vein.parts[id - 4500];
+    return part ? { type: 'vessel', layerKey: 'vessel_vein', part } : null;
+  }
+  if (id >= 4000 && layers.vessel_artery) {
+    const part = layers.vessel_artery.parts[id - 4000];
+    return part ? { type: 'vessel', layerKey: 'vessel_artery', part } : null;
+  }
   if (id >= 3900 && layers.organ_female_repro) {
     const part = layers.organ_female_repro.parts[id - 3900];
     return part ? { type: 'organ', layerKey: 'organ_female_repro', part } : null;
@@ -2003,6 +2288,8 @@ function clearIsolation() {
   syncMuscleVisibility();
   syncOrganVisibility();
   syncLigamentVisibility();
+  syncVesselVisibility();
+  syncNerveVisibility();
   if (layers.bone) layers.bone.mesh.visible = document.getElementById('chk-bone').checked;
 }
 
@@ -2012,7 +2299,7 @@ function setHoverHighlight(hit) {
     const lyr = layers[key];
     if (!lyr) continue;
     lyr.uniforms.uHoverId.value =
-      hit && (hit.type === 'muscle' || hit.type === 'bone' || hit.type === 'organ' || hit.type === 'ligament') && hit.layerKey === key
+      hit && (hit.type === 'muscle' || hit.type === 'bone' || hit.type === 'organ' || hit.type === 'ligament' || hit.type === 'vessel' || hit.type === 'nerve') && hit.layerKey === key
         ? hit.part.id
         : -1;
   }
@@ -2315,7 +2602,7 @@ function setNeuroMode(enabled) {
     const snap = state.preNeuroSnapshot;
     if (snap) {
       document.getElementById('chk-nerve').checked = snap.nerve;
-      if (layers.nerve) layers.nerve.mesh.visible = snap.nerve;
+      syncNerveVisibility();
       document.getElementById('chk-muscle').checked = snap.muscle;
       syncMuscleVisibility();
       state.showMeridians = snap.meridians;
@@ -2403,7 +2690,11 @@ function selectAnatomy(layerKey, part, fly = false) {
       ? 'organ'
       : layerKey.startsWith('ligament')
         ? 'ligament'
-        : 'muscle';
+        : layerKey.startsWith('vessel')
+          ? 'vessel'
+          : layerKey.startsWith('nerve')
+            ? 'nerve'
+            : 'muscle';
   state.selected = { type, layerKey, part };
 
   // Ensure the clicked/searched layer & part are visible
@@ -2436,6 +2727,16 @@ function selectAnatomy(layerKey, part, fly = false) {
     state.showLigamentCapsule = true;
     document.getElementById('chk-show-ligament-capsule').checked = true;
     syncLigamentVisibility();
+  } else if (layerKey === 'vessel_artery' || layerKey === 'vessel_vein') {
+    document.getElementById('chk-vessel').checked = true;
+    if (layerKey === 'vessel_artery') { state.showVesselArtery = true; document.getElementById('chk-vessel-artery').checked = true; }
+    else { state.showVesselVein = true; document.getElementById('chk-vessel-vein').checked = true; }
+    syncVesselVisibility();
+  } else if (layerKey === 'nerve_pns' || layerKey === 'nerve_cns') {
+    document.getElementById('chk-nerve').checked = true;
+    if (layerKey === 'nerve_pns') { state.showNervePns = true; document.getElementById('chk-nerve-pns').checked = true; }
+    else { state.showNerveCns = true; document.getElementById('chk-nerve-cns').checked = true; }
+    syncNerveVisibility();
   } else if (layerKey === 'bone' && !layers.bone.mesh.visible) {
     document.getElementById('chk-bone').checked = true;
     layers.bone.mesh.visible = true;
@@ -2462,7 +2763,11 @@ function selectAnatomy(layerKey, part, fly = false) {
         ? (organData?.centers || {})
         : type === 'ligament'
           ? (ligamentData?.centers || {})
-          : proxData.muscle_centers;
+          : type === 'vessel'
+            ? (vesselData?.centers || {})
+            : type === 'nerve'
+              ? (nerveData?.centers || {})
+              : proxData.muscle_centers;
     const c = centers[part.name];
     if (c) {
       const [wx, wy, wz] = warpFemaleJS(c[0], c[1], c[2], state.femaleT, false);
@@ -2472,7 +2777,7 @@ function selectAnatomy(layerKey, part, fly = false) {
         : new THREE.Vector3(wx * 0.85, 0, wz);
       if (out.lengthSq() < 100) out.set(0, 0, 1);
       out.normalize();
-      const dist = type === 'ligament' ? 420 : type === 'organ' ? 520 : 560;
+      const dist = (type === 'ligament' || type === 'vessel' || type === 'nerve') ? 440 : type === 'organ' ? 520 : 560;
       const camPos = target.clone().add(out.multiplyScalar(dist)).add(new THREE.Vector3(0, 45, 0));
       animateCamera(camPos, target);
     }
@@ -2482,10 +2787,13 @@ function selectAnatomy(layerKey, part, fly = false) {
 
 function clearSelection() {
   state.selected = null;
+  state.activeSymptom = null;
+  document.querySelectorAll('.sym-card.active').forEach((el) => el.classList.remove('active'));
   clearIsolation();
   clearHighlights();
   clearNeuroOverlay();
   updateAcupointInstances();
+  updateTungInstances();
   document.getElementById('inspector-empty').classList.remove('hidden');
   document.getElementById('inspector-content').classList.add('hidden');
   document.getElementById('btn-clear-selection').classList.add('hidden');
@@ -2513,6 +2821,14 @@ function toggleIsolateSelected() {
       }
     } else if (LIGAMENT_KEYS.includes(layerKey)) {
       for (const k of LIGAMENT_KEYS) {
+        if (layers[k]) layers[k].mesh.visible = k === layerKey;
+      }
+    } else if (VESSEL_KEYS.includes(layerKey)) {
+      for (const k of VESSEL_KEYS) {
+        if (layers[k]) layers[k].mesh.visible = k === layerKey;
+      }
+    } else if (NERVE_KEYS.includes(layerKey)) {
+      for (const k of NERVE_KEYS) {
         if (layers[k]) layers[k].mesh.visible = k === layerKey;
       }
     }
@@ -2745,9 +3061,15 @@ function renderAnatomyInspector(layerKey, part) {
   const isBone = layerKey === 'bone';
   const isOrgan = layerKey.startsWith('organ');
   const isLigament = layerKey.startsWith('ligament');
+  const isVessel = layerKey.startsWith('vessel');
+  const isNerve = layerKey.startsWith('nerve');
   const sysInfo = isOrgan ? organData?.systems?.[part.sys] : null;
   const ligCat = isLigament ? ligamentData?.categories?.[part.cat] : null;
   const ligMeta = isLigament ? ligamentData?.structures?.[part.base] : null;
+  const vesCat = isVessel ? vesselData?.categories?.[part.cat] : null;
+  const vesMeta = isVessel ? vesselData?.structures?.[part.base] : null;
+  const nrvCat = isNerve ? nerveData?.categories?.[part.cat] : null;
+  const nrvMeta = isNerve ? nerveData?.structures?.[part.base] : null;
   const sideText = getSideLabel(part.name);
 
   let catBadge = t('cat_anatomy');
@@ -2755,6 +3077,10 @@ function renderAnatomyInspector(layerKey, part) {
     catBadge = isEn() ? (sysInfo?.en || part.sys) : (sysInfo?.zh || t('badge_organ'));
   } else if (isLigament) {
     catBadge = isEn() ? (ligCat?.en || t('badge_ligament')) : (ligCat?.zh || t('badge_ligament'));
+  } else if (isVessel) {
+    catBadge = isEn() ? (vesCat?.en || t('badge_vessel')) : (vesCat?.zh || t('badge_vessel'));
+  } else if (isNerve) {
+    catBadge = isEn() ? (nrvCat?.en || t('badge_nerve')) : (nrvCat?.zh || t('badge_nerve'));
   } else {
     const mapKey = {
       muscle: 'cat_muscle',
@@ -2778,7 +3104,11 @@ function renderAnatomyInspector(layerKey, part) {
       ? (sysInfo?.points || []).map((pid) => ({ id: pid, code: pid.split('_')[0], dist_mm: null }))
       : isLigament
         ? (ligamentData?.ligament_to_points?.[part.name] || [])
-        : (proxData.muscle_to_points[part.name] || []);
+        : isVessel
+          ? (vesselData?.to_points?.[part.name] || [])
+          : isNerve
+            ? (nerveData?.to_points?.[part.name] || [])
+            : (proxData.muscle_to_points[part.name] || []);
 
   // Opposite side quick switch
   let oppName = null;
@@ -2787,13 +3117,13 @@ function renderAnatomyInspector(layerKey, part) {
   const oppId = oppName ? layers[layerKey]?.nameToId.get(oppName) : undefined;
   const oppLabel = part.name.endsWith('.l') ? t('insp_switch_R') : t('insp_switch_L');
 
-  const tagClass = isBone ? 'tag-bone' : isOrgan ? 'tag-pink' : isLigament ? 'tag-ligament' : 'tag-muscle';
+  const tagClass = isBone ? 'tag-bone' : isOrgan ? 'tag-pink' : isLigament ? 'tag-ligament' : isVessel ? 'tag-vessel' : isNerve ? 'tag-nerve' : 'tag-muscle';
 
   let html = `
     <div class="insp-header">
       <div class="insp-badges">
         <span class="tag ${tagClass}">${catBadge}</span>
-        ${!isBone && !isOrgan && !isLigament && part.depth ? `<span class="tag" style="background:rgba(245,158,11,0.18);color:#fde68a">${getDepthLabel(part.depth)}</span>` : ''}
+        ${!isBone && !isOrgan && !isLigament && !isVessel && !isNerve && part.depth ? `<span class="tag" style="background:rgba(245,158,11,0.18);color:#fde68a">${getDepthLabel(part.depth)}</span>` : ''}
         <span class="tag">${sideText}</span>
       </div>
       <div class="insp-title">${partPrimaryName(part)}</div>
@@ -2828,6 +3158,34 @@ function renderAnatomyInspector(layerKey, part) {
       html += `
         <div class="insp-box">
           <h4>${t('insp_lig_note_title')}</h4>
+          <p>${noteText}</p>
+        </div>
+      `;
+    }
+  }
+
+  if (isVessel) {
+    const noteText = isEn()
+      ? (vesMeta?.note_en || vesCat?.desc_en || '')
+      : (vesMeta?.note_zh || vesCat?.desc_zh || '');
+    if (noteText) {
+      html += `
+        <div class="insp-box">
+          <h4>${t('insp_vessel_note_title')}</h4>
+          <p>${noteText}</p>
+        </div>
+      `;
+    }
+  }
+
+  if (isNerve) {
+    const noteText = isEn()
+      ? (nrvMeta?.note_en || nrvCat?.desc_en || '')
+      : (nrvMeta?.note_zh || nrvCat?.desc_zh || '');
+    if (noteText) {
+      html += `
+        <div class="insp-box">
+          <h4>${t('insp_nerve_note_title')}</h4>
           <p>${noteText}</p>
         </div>
       `;
@@ -2917,7 +3275,216 @@ function animateCamera(toPos, toTgt, duration = 420) {
 // ============================================================================
 // 10. UI Population (Meridians, Beginner 25, Rulers, Unified Search)
 // ============================================================================
+function renderSymptomList() {
+  const listEl = document.getElementById('symptom-list');
+  if (!listEl || !symptomData) return;
+  listEl.innerHTML = '';
+  for (const sym of symptomData.items) {
+    const btn = document.createElement('button');
+    btn.className = `sym-card${state.activeSymptom?.id === sym.id ? ' active' : ''}`;
+    btn.dataset.symId = sym.id;
+    const title = isEn() ? sym.en : sym.zh;
+    const region = isEn() ? sym.region_en : sym.region_zh;
+    const ptLabels = sym.points.slice(0, 4).map((pid) => pointDisplayName(pid.split('_')[0])).join(' · ');
+    btn.innerHTML = `
+      <div class="sym-top">
+        <span class="sym-name">${sym.icon} ${title}</span>
+        <span class="sym-region">${region}</span>
+      </div>
+      <div class="sym-meta">${ptLabels}</div>
+    `;
+    btn.addEventListener('click', () => selectSymptom(sym, true));
+    listEl.appendChild(btn);
+  }
+}
+
+function selectSymptom(sym, fly = true) {
+  clearIsolation();
+  clearHighlights();
+  clearNeuroOverlay();
+  state.activeSymptom = sym;
+  state.selected = { type: 'symptom', symptom: sym };
+
+  document.querySelectorAll('.sym-card').forEach((el) => {
+    el.classList.toggle('active', el.dataset.symId === sym.id);
+  });
+
+  // Ensure muscles & acupoints & relevant meridians are visible
+  document.getElementById('chk-muscle').checked = true;
+  syncMuscleVisibility();
+  state.showPoints = true;
+  document.getElementById('chk-points').checked = true;
+  for (const pid of sym.points) {
+    const pt = pointById.get(pid);
+    if (pt) state.visibleMeridians.add(pt.meridian);
+  }
+  syncMeridianCheckboxes();
+  updateMeridianVisibility();
+
+  // Highlight related tight muscles across all 3 depth layers
+  const auxSlotUsed = {};
+  (sym.muscles || []).slice(0, 4).forEach((mName, idx) => {
+    const entry = findMuscleEntry(mName);
+    if (!entry) return;
+    const lyr = layers[entry.layerKey];
+    if (idx === 0) {
+      lyr.uniforms.uSelectId.value = entry.id;
+    } else {
+      const slot = auxSlotUsed[entry.layerKey] || 0;
+      if (slot === 0) lyr.uniforms.uAux0.value = entry.id;
+      else if (slot === 1) lyr.uniforms.uAux1.value = entry.id;
+      else if (slot === 2) lyr.uniforms.uAux2.value = entry.id;
+      auxSlotUsed[entry.layerKey] = slot + 1;
+    }
+  });
+
+  // Show Tung diamonds if this symptom includes Master Tung counterparts
+  if (sym.tung && sym.tung.length > 0 && !state.tungMode) {
+    tungGroup.visible = true;
+    state.tungMode = true;
+    document.getElementById('chk-tung-mode').checked = true;
+    const pill = document.getElementById('btn-tung-toggle');
+    if (pill) {
+      pill.textContent = t('btn_tung_on');
+      pill.classList.add('pill-tung-on');
+    }
+    rebuildTungDaomaLines();
+  }
+
+  updateAcupointInstances();
+  updateTungInstances();
+  renderSymptomInspector(sym);
+  document.getElementById('btn-clear-selection').classList.remove('hidden');
+
+  if (fly && sym.cam) {
+    animateCamera(sym.cam.pos, sym.cam.tgt);
+  }
+  requestRender();
+}
+
+function renderSymptomInspector(sym) {
+  const title = isEn() ? sym.en : sym.zh;
+  const sub = isEn() ? sym.zh : sym.en;
+  const region = isEn() ? sym.region_en : sym.region_zh;
+  const summary = isEn() ? sym.summary_en : sym.summary_zh;
+  const disclaimer = isEn() ? symptomData.disclaimer_en : symptomData.disclaimer_zh;
+
+  let html = `
+    <div class="insp-header">
+      <div class="insp-badges">
+        <span class="tag tag-pink">${t('insp_sym_badge')}</span>
+        <span class="tag">${region}</span>
+      </div>
+      <div class="insp-title">${sym.icon} ${title}</div>
+      <div class="insp-sub">${sub}</div>
+      <div class="insp-actions">
+        <button class="act-btn primary" id="btn-sym-neuro">${t('insp_sym_open_neuro')}</button>
+        <button class="act-btn" id="btn-sym-clear">${t('insp_sym_clear')}</button>
+      </div>
+    </div>
+    <div class="insp-box female-box">
+      <p>${summary}</p>
+      <p class="neuro-caveat">${disclaimer}</p>
+    </div>
+  `;
+
+  if (sym.muscles && sym.muscles.length > 0) {
+    html += `<div class="insp-box"><h4>${t('insp_sym_muscles')}</h4><div class="struct-list">`;
+    for (const mName of sym.muscles) {
+      const mBase = stripSide(mName);
+      const mMeta = twDict.muscles[mBase];
+      const mZh = mMeta?.zh || mBase;
+      const depthTxt = mMeta?.depth ? `・${getDepthLabel(mMeta.depth)}` : '';
+      html += `
+        <button class="struct-btn" data-jump-muscle="${encodeURIComponent(mName)}">
+          <div>
+            <span class="s-name">${isEn() ? mBase : mZh} (${getSideLabel(mName)})</span>
+            <span class="s-en">${isEn() ? mZh : mBase}${depthTxt}</span>
+          </div>
+          <span class="s-dist">💪</span>
+        </button>
+      `;
+    }
+    html += `</div></div>`;
+  }
+
+  if (sym.points && sym.points.length > 0) {
+    html += `<div class="insp-box"><h4>${t('insp_sym_points')}</h4><div class="struct-list">`;
+    for (const pid of sym.points) {
+      const pt = pointById.get(pid);
+      if (!pt) continue;
+      const mTw = twDict.meridians[pt.meridian];
+      const hasEv = Boolean(neuroData?.evidence?.[pt.code]);
+      html += `
+        <button class="struct-btn" data-jump-point="${pt.id}">
+          <div>
+            <span class="s-name">${pointDisplayName(pt.code, pt.name_zh)} (${pt.code})${hasEv ? ' 🧠' : ''}</span>
+            <span class="s-en" style="color:${mTw?.color || '#94a3b8'}">${meridianLabel(pt.meridian)} ・ ${getSideCodeLabel(pt.side)}</span>
+          </div>
+          <span class="s-dist">${t('insp_key_point')}</span>
+        </button>
+      `;
+    }
+    html += `</div></div>`;
+  }
+
+  if (sym.tung && sym.tung.length > 0) {
+    html += `<div class="insp-box tung-box"><h4>${t('insp_sym_tung')}</h4><div class="struct-list">`;
+    for (const tid of sym.tung) {
+      const tp = tungById.get(tid);
+      if (!tp) continue;
+      html += `
+        <button class="struct-btn" data-jump-tung="${tp.id}">
+          <div>
+            <span class="s-name">☯ ${tungDisplayName(tp)} (${tp.code})</span>
+            <span class="s-en">${tungZoneLabel(tp)} ・ ${tungGroupLabel(tp)}</span>
+          </div>
+          <span class="s-dist">☯</span>
+        </button>
+      `;
+    }
+    html += `</div></div>`;
+  }
+
+  const box = document.getElementById('inspector-content');
+  box.innerHTML = html;
+  document.getElementById('inspector-empty').classList.add('hidden');
+  box.classList.remove('hidden');
+  openMobileSheet();
+  closeMobileDrawer();
+
+  box.querySelector('#btn-sym-clear')?.addEventListener('click', clearSelection);
+  box.querySelector('#btn-sym-neuro')?.addEventListener('click', () => {
+    const firstEvPt = sym.points.map((id) => pointById.get(id)).find((p) => p && neuroData?.evidence?.[p.code]);
+    setNeuroMode(true);
+    if (firstEvPt) selectPoint(firstEvPt, true);
+  });
+  box.querySelectorAll('[data-jump-muscle]').forEach((btn) => {
+    const mName = decodeURIComponent(btn.dataset.jumpMuscle);
+    btn.addEventListener('mouseenter', () => {
+      const entry = findMuscleEntry(mName);
+      if (entry) setHoverHighlight({ type: 'muscle', layerKey: entry.layerKey, part: entry.part });
+    });
+    btn.addEventListener('mouseleave', () => setHoverHighlight(null));
+    btn.addEventListener('click', () => {
+      const entry = findMuscleEntry(mName);
+      if (entry) selectAnatomy(entry.layerKey, entry.part, true);
+    });
+  });
+  box.querySelectorAll('[data-jump-point]').forEach((btn) => {
+    const pt = pointById.get(btn.dataset.jumpPoint);
+    btn.addEventListener('mouseenter', () => { if (pt) setHoverHighlight({ type: 'point', point: pt }); });
+    btn.addEventListener('mouseleave', () => setHoverHighlight(null));
+    btn.addEventListener('click', () => { if (pt) selectPoint(pt, true); });
+  });
+  box.querySelectorAll('[data-jump-tung]').forEach((btn) => {
+    const tp = tungById.get(btn.dataset.jumpTung);
+    btn.addEventListener('click', () => { if (tp) selectTungPoint(tp, true); });
+  });
+}
+
 function buildLeftPanels() {
+  renderSymptomList();
   // 14 Meridians grouped
   const merList = document.getElementById('meridian-list');
   const groups = ['手三陰', '手三陽', '足三陽', '足三陰', '任督二脈'];
@@ -3139,6 +3706,28 @@ function setupSearch() {
 
     const hits = [];
 
+    // 0. Symptoms / Body Regions
+    if (symptomData) {
+      for (const sym of symptomData.items) {
+        if (
+          sym.zh.toLowerCase().includes(q) ||
+          sym.en.toLowerCase().includes(q) ||
+          sym.region_zh.toLowerCase().includes(q) ||
+          sym.region_en.toLowerCase().includes(q) ||
+          sym.summary_zh.toLowerCase().includes(q)
+        ) {
+          hits.push({
+            type: 'symptom',
+            title: `${sym.icon} ${isEn() ? sym.en : sym.zh}`,
+            sub: `${isEn() ? sym.region_en : sym.region_zh} ・ ${sym.points.length} ${t('mer_pts_suffix')}`,
+            badge: t('badge_symptom'),
+            badgeClass: 'badge-symptom',
+            action: () => selectSymptom(sym, true),
+          });
+        }
+      }
+    }
+
     // 1. Meridians
     for (const [code, m] of Object.entries(twDict.meridians)) {
       if (
@@ -3319,6 +3908,64 @@ function setupSearch() {
       }
     }
 
+    // 7. Vessels (auto-loads vessel layer on click!)
+    if (vesselData) {
+      const seenV = new Set();
+      for (const [base, info] of Object.entries(vesselData.structures)) {
+        if (seenV.has(base)) continue;
+        if (info.zh.toLowerCase().includes(q) || base.toLowerCase().includes(q)) {
+          seenV.add(base);
+          const catObj = vesselData.categories[info.cat];
+          const catLabel = isEn() ? (catObj?.en || t('badge_vessel')) : (catObj?.zh || t('badge_vessel'));
+          hits.push({
+            type: 'vessel',
+            title: isEn() ? base : info.zh,
+            sub: `${isEn() ? info.zh : base} ・ ${catLabel}`,
+            badge: catLabel,
+            badgeClass: 'badge-vessel',
+            action: async () => {
+              document.getElementById('chk-vessel').checked = true;
+              await loadVesselLayer();
+              document.getElementById('chk-muscle').checked = false;
+              syncMuscleVisibility();
+              const targetKey = info.vein ? 'vessel_vein' : 'vessel_artery';
+              const match = layers[targetKey]?.parts.find((p) => p.base === base);
+              if (match) selectAnatomy(targetKey, match, true);
+            },
+          });
+        }
+      }
+    }
+
+    // 8. Nerves & Brain (auto-loads nerve layer on click!)
+    if (nerveData) {
+      const seenN = new Set();
+      for (const [base, info] of Object.entries(nerveData.structures)) {
+        if (seenN.has(base)) continue;
+        if (info.zh.toLowerCase().includes(q) || base.toLowerCase().includes(q)) {
+          seenN.add(base);
+          const catObj = nerveData.categories[info.cat];
+          const catLabel = isEn() ? (catObj?.en || t('badge_nerve')) : (catObj?.zh || t('badge_nerve'));
+          hits.push({
+            type: 'nerve',
+            title: isEn() ? base : info.zh,
+            sub: `${isEn() ? info.zh : base} ・ ${catLabel}`,
+            badge: catLabel,
+            badgeClass: 'badge-nerve',
+            action: async () => {
+              document.getElementById('chk-nerve').checked = true;
+              await loadNerveLayer();
+              document.getElementById('chk-muscle').checked = false;
+              syncMuscleVisibility();
+              const targetKey = info.cns ? 'nerve_cns' : 'nerve_pns';
+              const match = layers[targetKey]?.parts.find((p) => p.base === base);
+              if (match) selectAnatomy(targetKey, match, true);
+            },
+          });
+        }
+      }
+    }
+
     const top = hits.slice(0, 28);
     if (top.length === 0) {
       resultsEl.innerHTML = `<div class="search-item"><span class="search-item-sub">${t('search_empty', { q: input.value })}</span></div>`;
@@ -3389,6 +4036,16 @@ function showTooltip(hit, clientX, clientY) {
     const catLbl = isEn() ? (cat?.en || t('badge_ligament')) : (cat?.zh || t('badge_ligament'));
     main = `🔗 ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
     sub = `${partSecondaryName(hit.part)} ・ ${catLbl}`;
+  } else if (hit.type === 'vessel') {
+    const cat = vesselData?.categories?.[hit.part.cat];
+    const catLbl = isEn() ? (cat?.en || t('badge_vessel')) : (cat?.zh || t('badge_vessel'));
+    main = `🩸 ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
+    sub = `${partSecondaryName(hit.part)} ・ ${catLbl}`;
+  } else if (hit.type === 'nerve') {
+    const cat = nerveData?.categories?.[hit.part.cat];
+    const catLbl = isEn() ? (cat?.en || t('badge_nerve')) : (cat?.zh || t('badge_nerve'));
+    main = `⚡ ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
+    sub = `${partSecondaryName(hit.part)} ・ ${catLbl}`;
   } else if (hit.type === 'bone') {
     main = `🦴 ${partPrimaryName(hit.part)} (${getSideLabel(hit.part.name)})`;
     sub = partSecondaryName(hit.part);
@@ -3456,7 +4113,10 @@ function updateSelectedPin() {
   }
   let pos3 = null;
   let text = '';
-  if (state.selected.type === 'tung') {
+  if (state.selected.type === 'symptom') {
+    pinEl.classList.add('hidden');
+    return;
+  } else if (state.selected.type === 'tung') {
     const tp = state.selected.point;
     pos3 = warpFemaleJS(tp.pos[0], tp.pos[1], tp.pos[2], state.femaleT, false);
     text = `☯ ${tungDisplayName(tp)} (${tp.code})`;
@@ -3471,7 +4131,11 @@ function updateSelectedPin() {
         ? (organData?.centers || {})
         : state.selected.type === 'ligament'
           ? (ligamentData?.centers || {})
-          : proxData.muscle_centers;
+          : state.selected.type === 'vessel'
+            ? (vesselData?.centers || {})
+            : state.selected.type === 'nerve'
+              ? (nerveData?.centers || {})
+              : proxData.muscle_centers;
     const c = centers[state.selected.part.name];
     if (c) pos3 = warpFemaleJS(c[0], c[1], c[2], state.femaleT, false);
     text = `${partPrimaryName(state.selected.part)} (${getSideLabel(state.selected.part.name)})`;
@@ -3508,6 +4172,8 @@ function setLanguage(lang) {
   if (neuroPill) neuroPill.textContent = state.neuroMode ? t('btn_neuro_on') : t('btn_neuro_off');
   const tungPill = document.getElementById('btn-tung-toggle');
   if (tungPill) tungPill.textContent = state.tungMode ? t('btn_tung_on') : t('btn_tung_off');
+  const clipPill = document.getElementById('btn-clip-toggle');
+  if (clipPill) clipPill.textContent = state.clipAxis !== 'off' ? t('btn_clip_on') : t('btn_clip_off');
 
   refreshAllLayerStatuses();
   syncMuscleVisibility();
@@ -3520,6 +4186,8 @@ function setLanguage(lang) {
       renderPointInspector(state.selected.point);
     } else if (state.selected.type === 'tung') {
       renderTungInspector(state.selected.point);
+    } else if (state.selected.type === 'symptom') {
+      renderSymptomInspector(state.selected.symptom);
     } else {
       renderAnatomyInspector(state.selected.layerKey, state.selected.part);
     }
@@ -3714,18 +4382,60 @@ function wireUIEvents() {
     }
   });
 
-  // Optional lazy-loaded layers
-  for (const key of ['vessel', 'nerve']) {
-    document.getElementById(`chk-${key}`).addEventListener('change', (e) => {
-      if (e.target.checked) {
-        loadOptionalLayer(key);
-      } else if (layers[key]) {
-        layers[key].mesh.visible = false;
-        updatePerfBadge();
-        requestRender();
-      }
-    });
-  }
+  // Vessel master + artery/vein toggles
+  document.getElementById('chk-vessel').addEventListener('change', (e) => {
+    if (e.target.checked) loadVesselLayer();
+    else syncVesselVisibility();
+  });
+  document.getElementById('chk-vessel-artery').addEventListener('change', (e) => {
+    state.showVesselArtery = e.target.checked;
+    if (e.target.checked && !layers.vessel_artery) {
+      document.getElementById('chk-vessel').checked = true;
+      loadVesselLayer();
+    } else syncVesselVisibility();
+  });
+  document.getElementById('chk-vessel-vein').addEventListener('change', (e) => {
+    state.showVesselVein = e.target.checked;
+    if (e.target.checked && !layers.vessel_vein) {
+      document.getElementById('chk-vessel').checked = true;
+      loadVesselLayer();
+    } else syncVesselVisibility();
+  });
+
+  // Nerve master + PNS/CNS toggles
+  document.getElementById('chk-nerve').addEventListener('change', (e) => {
+    if (e.target.checked) loadNerveLayer();
+    else syncNerveVisibility();
+  });
+  document.getElementById('chk-nerve-pns').addEventListener('change', (e) => {
+    state.showNervePns = e.target.checked;
+    if (e.target.checked && !layers.nerve_pns) {
+      document.getElementById('chk-nerve').checked = true;
+      loadNerveLayer();
+    } else syncNerveVisibility();
+  });
+  document.getElementById('chk-nerve-cns').addEventListener('change', (e) => {
+    state.showNerveCns = e.target.checked;
+    if (e.target.checked && !layers.nerve_cns) {
+      document.getElementById('chk-nerve').checked = true;
+      loadNerveLayer();
+    } else syncNerveVisibility();
+  });
+
+  // 3D Cross-Section Clipping controls
+  document.querySelectorAll('.clip-btn').forEach((btn) => {
+    btn.addEventListener('click', () => setClipState(btn.dataset.clipAxis));
+  });
+  document.getElementById('clip-pos')?.addEventListener('input', (e) => {
+    setClipState(state.clipAxis, Number(e.target.value));
+  });
+  document.getElementById('btn-clip-flip')?.addEventListener('click', () => {
+    setClipState(state.clipAxis, state.clipPos, !state.clipFlip);
+  });
+  document.getElementById('btn-clip-toggle')?.addEventListener('click', () => {
+    if (state.clipAxis === 'off') setClipState('y', 1140, false);
+    else setClipState('off');
+  });
 
   // Overlay toggles
   document.getElementById('chk-points').addEventListener('change', (e) => {
@@ -3924,13 +4634,16 @@ async function init() {
   const loadText = document.getElementById('loading-text');
   try {
     loadText.textContent = t('loading_index');
-    const [twRes, proxRes, neuroRes, tungRes, organRes, ligRes, ptsRes, merRes, rulRes] = await Promise.all([
+    const [twRes, proxRes, neuroRes, tungRes, organRes, ligRes, vesRes, nrvRes, symRes, ptsRes, merRes, rulRes] = await Promise.all([
       fetch('./data/tw_dictionary.json').then((r) => r.json()),
       fetch('./data/anatomy_proximity.json').then((r) => r.json()),
       fetch('./data/neuro_evidence.json').then((r) => r.json()),
       fetch('./data/tung_points.json').then((r) => r.json()),
       fetch('./data/organ_dictionary.json').then((r) => r.json()),
       fetch('./data/ligament_dictionary.json').then((r) => r.json()),
+      fetch('./data/vessel_dictionary.json').then((r) => r.json()),
+      fetch('./data/nerve_dictionary.json').then((r) => r.json()),
+      fetch('./data/symptoms.json').then((r) => r.json()),
       fetch('./data/points.json').then((r) => r.json()),
       fetch('./data/meridians.json').then((r) => r.json()),
       fetch('./data/rulers.json').then((r) => r.json()),
@@ -3942,6 +4655,9 @@ async function init() {
     tungData = tungRes;
     organData = organRes;
     ligamentData = ligRes;
+    vesselData = vesRes;
+    nerveData = nrvRes;
+    symptomData = symRes;
     for (const tp of tungData.points) tungById.set(tp.id, tp);
     meridiansRaw = merRes;
     rulersRaw = rulRes;
@@ -4017,6 +4733,43 @@ async function init() {
         } else {
           animateCamera(CAM_PRESETS.leg.pos, CAM_PRESETS.leg.tgt, 10);
         }
+      }
+    }
+    if (params.get('vessel') === '1') {
+      document.getElementById('chk-vessel').checked = true;
+      document.getElementById('chk-muscle').checked = false;
+      syncMuscleVisibility();
+      await loadVesselLayer();
+      const aorta = layers.vessel_artery?.parts.find((p) => p.base === 'Abdominal aorta') || layers.vessel_artery?.parts[0];
+      if (aorta) selectAnatomy('vessel_artery', aorta, false);
+      animateCamera([180, 1140, 1080], [0, 1080, 0], 10);
+    }
+    if (params.get('nerve') === '1') {
+      document.getElementById('chk-nerve').checked = true;
+      document.getElementById('chk-muscle').checked = false;
+      syncMuscleVisibility();
+      await loadNerveLayer();
+      const sciatic = layers.nerve_pns?.parts.find((p) => p.base === 'Sciatic nerve');
+      if (sciatic) selectAnatomy('nerve_pns', sciatic, false);
+      animateCamera([260, 860, -1080], [0, 820, 0], 10);
+    }
+    const qClip = params.get('clip');
+    if (qClip) {
+      const [ax, valStr] = qClip.split(':');
+      if (['x', 'y', 'z'].includes(ax)) {
+        document.getElementById('chk-organ').checked = true;
+        await loadOrganLayer();
+        setClipState(ax, valStr ? Number(valStr) : null, false);
+        if (ax === 'y') animateCamera([260, 1520, 760], [0, Number(valStr || 1140), 0], 10);
+        else if (ax === 'x') animateCamera([860, 1120, 420], [0, 1080, 0], 10);
+      }
+    }
+    const qSym = params.get('symptom');
+    if (qSym && symptomData) {
+      const found = symptomData.items.find((s) => s.id === qSym);
+      if (found) {
+        document.querySelector('[data-tab="symptoms"]')?.click();
+        selectSymptom(found, true);
       }
     }
     const qTung = params.get('tung_point');
